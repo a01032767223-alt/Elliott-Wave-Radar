@@ -32,7 +32,10 @@ function boot() {
     setAttribute(k, v) { this.attrs[k] = v; }, getAttribute(k) { return this.attrs[k]; },
     hasAttribute(k) { return k in this.attrs; }, removeAttribute(k) { delete this.attrs[k]; },
     classList: { add() {}, remove() {}, contains: () => false },
-    getContext: () => new Proxy({}, { get: () => () => {}, set: () => true }),
+    getContext: () => new Proxy({}, {
+      get: (t, k) => k === 'measureText' ? (s => ({ width: String(s).length * 6 })) : () => {},
+      set: () => true
+    }),
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 400 }),
     addEventListener() {}, setPointerCapture() {}, focus() {}
   });
