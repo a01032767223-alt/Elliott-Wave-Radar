@@ -1,6 +1,6 @@
 {
   "name": "elliott-wave-radar",
-  "version": "1.5.0",
+  "version": "1.7.0",
   "description": "엘리어트 파동 자동 카운팅과 피보나치·거래량·RSI 합류 분석 PWA",
   "private": true,
   "type": "module",

@@ -146,7 +146,7 @@ test('게이지에 눈금 의미가 표시된다', () => {
 });
 
 test('게이지 색이 현재 파동 색과 통일된다', () => {
-  const m = html.match(/const C = \{([\s\S]*?)\};/);
+  const m = html.match(/const CLR = \{([\s\S]*?)\};/);
   const wave = m[1].match(/wave:\s*'(#[0-9A-Fa-f]{6})'/)[1];
   assert.ok(html.includes(`stroke="${wave}" stroke-width="13"`),
     '게이지 호 색이 현재 파동 색과 다름');

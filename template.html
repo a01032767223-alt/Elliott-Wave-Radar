@@ -545,7 +545,7 @@ function scales(w,h,lo,hi){
  * 중요도가 높은 선일수록 채도 높은 형광색과 발광 효과를 준다.
  *   무효화선 > 진입존 > 목표 > 현재 파동 > 피보 > 직전 파동
  */
-const C = {
+const CLR = {
   wave:     '#FFC53D',   // 현재 파동 — 밝은 앰버
   wavePrev: '#6E8A7A',   // 직전 파동 — 세이지 그린 (하락 캔들 파랑과 분리)
   fib:      '#9B7BD4',   // 피보 되돌림 — 보라 (회색 계열과 확실히 분리)
@@ -598,11 +598,11 @@ function drawPrice(){
     const y1=S.Y(F.entryZone.from), y2=S.Y(F.entryZone.to);
     x.fillStyle='rgba(43,224,138,.12)';
     x.fillRect(PAD.l,Math.min(y1,y2),w-PAD.l-PAD.r,Math.abs(y2-y1));
-    x.strokeStyle=C.entry; x.setLineDash([4,3]); x.lineWidth=1.4;
-    glow(x,C.entry,6);
+    x.strokeStyle=CLR.entry; x.setLineDash([4,3]); x.lineWidth=1.4;
+    glow(x,CLR.entry,6);
     for(const yy of [y1,y2]){ x.beginPath(); x.moveTo(PAD.l,yy); x.lineTo(w-PAD.r,yy); x.stroke(); }
     noGlow(x); x.setLineDash([]);
-    tag(x,'진입존',PAD.l+4,Math.min(y1,y2)+11,C.entry);
+    tag(x,'진입존',PAD.l+4,Math.min(y1,y2)+11,CLR.entry);
   }
 
   /* 피보 되돌림 (주 카운트의 1파 기준) */
@@ -640,13 +640,17 @@ function drawPrice(){
 
   /* 목표 / 무효화선 */
   if(F&&F.available){
-    line(x,S,w,F.target1,C.target,[3,4],'목표 1',6);
-    if(F.target2>=S.L&&F.target2<=S.H) line(x,S,w,F.target2,C.targetDim,[3,4],'목표 2');
-    line(x,S,w,F.invalidation,C.invalid,[7,4],'무효화선',9);
+    line(x,S,w,F.target1,CLR.target,[3,4],'목표 1',6);
+    if(F.target2>=S.L&&F.target2<=S.H) line(x,S,w,F.target2,CLR.targetDim,[3,4],'목표 2');
+    line(x,S,w,F.invalidation,CLR.invalid,[7,4],'무효화선',9);
   }
 
   /* 직전 완료 구조 — 맥락용으로 흐리게 먼저 깔고, 현재 구조를 그 위에 올린다 */
   const prev=R?.previous;
+  /* 두 구조는 접점(직전의 끝 = 현재의 시작)을 공유한다.
+     충돌 회피를 따로 계산하면 그 자리에서 마커가 포개져 숫자가 가려지므로
+     하나의 목록을 공유해 서로 비켜 놓는다. */
+  const placedAll=[];
   if(showPrev&&prev&&prev.pivots&&state.view==='primary'){
     const P=prev.pivots;
     x.strokeStyle='rgba(110,138,122,.8)'; x.lineWidth=1.3; x.setLineDash([5,3]);
@@ -658,17 +662,17 @@ function drawPrice(){
     const pl = prev.kind==='impulse' ? ['0','1','2','3','4','5']
              : prev.kind==='triangle' ? ['0','A','B','C','D','E']
              : ['0','A','B','C'];
-    const R2=6.5, placedP=[];
+    const R2=6.5;
     P.forEach((p,i)=>{
       if(!pl[i]) return;
       const px=S.X(p.index), py=S.Y(p.price);
       const above=p.type==='H';
       let ly=above?py-14:py+14;
-      for(let g=0;g<12;g++){
-        if(!placedP.some(q=>Math.abs(q.x-px)<R2*2.1&&Math.abs(q.y-ly)<R2*2.1)) break;
-        ly+=above?-(R2*2.2):(R2*2.2);
+      for(let g=0;g<14;g++){
+        if(!placedAll.some(q=>Math.abs(q.x-px)<q.r+R2+3&&Math.abs(q.y-ly)<q.r+R2+3)) break;
+        ly+=above?-(R2*2.4):(R2*2.4);
       }
-      placedP.push({x:px,y:ly});
+      placedAll.push({x:px,y:ly,r:R2});
       x.strokeStyle='rgba(110,138,122,.75)'; x.lineWidth=1;
       x.beginPath(); x.moveTo(px,py); x.lineTo(px,ly+(above?R2-1:-(R2-1))); x.stroke();
       x.beginPath(); x.arc(px,ly,R2,0,7);
@@ -684,8 +688,8 @@ function drawPrice(){
   /* 파동 경로 + 라벨 — 이 화면의 주인공 */
   if(wave&&wave.pivots){
     const P=wave.pivots;
-    x.strokeStyle=C.wave; x.lineWidth=2; x.setLineDash([]);
-    glow(x,C.wave,5);
+    x.strokeStyle=CLR.wave; x.lineWidth=2; x.setLineDash([]);
+    glow(x,CLR.wave,5);
     x.beginPath();
     P.forEach((p,i)=>{ const px=S.X(p.index),py=S.Y(p.price);
       i?x.lineTo(px,py):x.moveTo(px,py); });
@@ -697,28 +701,28 @@ function drawPrice(){
                  : ['0','A','B','C'];
     /* 라벨이 겹치지 않도록 배치한다. 축소하면 피벗 간격이 좁아져
        그냥 그리면 마커가 서로 포개져 읽을 수 없게 된다. */
-    const R=8.5, placed=[];
+    const R=8.5;
     P.forEach((p,i)=>{
       if(!labels[i]) return;
       const px=S.X(p.index), py=S.Y(p.price);
       const above=p.type==='H';
       let ly=above?py-18:py+18;
       // 이미 놓인 라벨과 겹치면 스템을 더 늘려 비켜 놓는다
-      for(let guard=0;guard<14;guard++){
-        const hit=placed.some(q=>Math.abs(q.x-px)<R*2.1&&Math.abs(q.y-ly)<R*2.1);
+      for(let guard=0;guard<16;guard++){
+        const hit=placedAll.some(q=>Math.abs(q.x-px)<q.r+R+3&&Math.abs(q.y-ly)<q.r+R+3);
         if(!hit) break;
-        ly+=above?-(R*2.2):(R*2.2);
+        ly+=above?-(R*2.4):(R*2.4);
       }
-      placed.push({x:px,y:ly});
+      placedAll.push({x:px,y:ly,r:R});
 
       /* 측량 표지 — 스템 + 원형 마커 */
-      x.strokeStyle=C.wave; x.lineWidth=1;
+      x.strokeStyle=CLR.wave; x.lineWidth=1;
       x.beginPath(); x.moveTo(px,py); x.lineTo(px,ly+(above?R-1:-(R-1))); x.stroke();
       x.beginPath(); x.arc(px,ly,R,0,7);
       const start=i===0;
-      x.fillStyle=p.tentative?'#0F2A36':start?'#16394A':C.wave; x.fill();
-      x.strokeStyle=C.wave; x.lineWidth=1.4; x.stroke();
-      x.fillStyle=(p.tentative||start)?C.wave:'#0A1E28';
+      x.fillStyle=p.tentative?'#0F2A36':start?'#16394A':CLR.wave; x.fill();
+      x.strokeStyle=CLR.wave; x.lineWidth=1.4; x.stroke();
+      x.fillStyle=(p.tentative||start)?CLR.wave:'#0A1E28';
       x.font='600 11px IBM Plex Mono'; x.textAlign='center'; x.textBaseline='middle';
       x.fillText(labels[i],px,ly+.5);
       x.textAlign='left'; x.textBaseline='middle';
