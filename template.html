@@ -585,6 +585,7 @@ function drawPrice(){
     }
   }
   const S=scales(w,h,lo,hi);
+  annoReset();
 
   /* 등심선 격자 — 해도의 수심 등고선 */
   x.strokeStyle='#16394A'; x.lineWidth=1;
@@ -592,7 +593,7 @@ function drawPrice(){
   for(let i=0;i<=4;i++){
     const p=S.L+(S.H-S.L)*i/4, y=Math.round(S.Y(p))+.5;
     x.beginPath(); x.moveTo(PAD.l,y); x.lineTo(w-PAD.r,y); x.stroke();
-    x.fillStyle='#5A8090'; x.fillText(fmt(p),w-PAD.r+6,y);
+    ANNO.right.push({y,price:p,col:'#5A8090',axis:true,prio:9});
   }
 
   /* 진입존 */
@@ -604,9 +605,9 @@ function drawPrice(){
     glow(x,CLR.entry,6);
     for(const yy of [y1,y2]){ x.beginPath(); x.moveTo(PAD.l,yy); x.lineTo(w-PAD.r,yy); x.stroke(); }
     noGlow(x); x.setLineDash([]);
-    tag(x,'진입존',PAD.l+4,Math.min(y1,y2)-6,CLR.entry);
-    priceTag(x,w,y2,F.entryZone.to,CLR.entry);
-    priceTag(x,w,y1,F.entryZone.from,CLR.entry);
+    annoLine(Math.min(y1,y2)-6,'진입존',null,CLR.entry,2);
+    annoLine(y2,null,F.entryZone.to,CLR.entry,2);
+    annoLine(y1,null,F.entryZone.from,CLR.entry,3);
   }
 
   /* 피보 되돌림 (주 카운트의 1파 기준) */
@@ -621,8 +622,7 @@ function drawPrice(){
       x.beginPath(); x.moveTo(PAD.l,y); x.lineTo(w-PAD.r,y); x.stroke();
       // 선 간격이 좁으면 라벨은 생략한다 (겹쳐 읽을 수 없게 되므로)
       if(Math.abs(y-lastLabelY)>=11){
-        x.fillStyle='#9B7BD4'; x.font='9px IBM Plex Mono';
-        x.fillText((l.ratio*100).toFixed(1)+'%  '+fmt(l.price),PAD.l+3,y-6);
+        annoLine(y-6,(l.ratio*100).toFixed(1)+'%  '+fmt(l.price),null,'#9B7BD4',8);
         lastLabelY=y;
       }
     }
@@ -644,9 +644,9 @@ function drawPrice(){
 
   /* 목표 / 무효화선 */
   if(F&&F.available){
-    line(x,S,w,F.target1,CLR.target,[3,4],'목표 1',6);
-    if(F.target2>=S.L&&F.target2<=S.H) line(x,S,w,F.target2,CLR.targetDim,[3,4],'목표 2');
-    line(x,S,w,F.invalidation,CLR.invalid,[7,4],'무효화선',9);
+    line(x,S,w,F.target1,CLR.target,[3,4],'목표 1',6,4);
+    if(F.target2>=S.L&&F.target2<=S.H) line(x,S,w,F.target2,CLR.targetDim,[3,4],'목표 2',0,6);
+    line(x,S,w,F.invalidation,CLR.invalid,[7,4],'무효화선',9,1);
   }
 
   /* 직전 완료 구조 — 맥락용으로 흐리게 먼저 깔고, 현재 구조를 그 위에 올린다 */
@@ -699,8 +699,8 @@ function drawPrice(){
         x.strokeStyle='rgba(234,242,243,.45)'; x.lineWidth=1; x.setLineDash([2,3]);
         x.beginPath(); x.moveTo(PAD.l,y); x.lineTo(w-PAD.r,y); x.stroke();
         x.setLineDash([]);
-        priceTag(x,w,y,last.c,CLR.price,'#0A1E28');
-        tag(x,'현재가',PAD.l+4,y-7,'#B9CBD2');
+        ANNO.right.push({y,price:last.c,col:CLR.price,fg:'#0A1E28',prio:0});
+        annoLine(y-7,'현재가',null,'#B9CBD2',0);
       }
     }
   }
@@ -748,17 +748,70 @@ function drawPrice(){
       x.textAlign='left'; x.textBaseline='middle';
     });
   }
+
+  /* 모아둔 주석을 중요도 순으로 배치해 그린다 */
+  drawAnno(x,w,h);
+
+  /* 진입 기준이 없을 때는 그 이유를 화면에 알린다.
+     아무것도 안 그려지면 사용자는 앱이 고장난 것으로 오해한다. */
+  if(state.view==='primary'&&R&&(!F||!F.available)){
+    const why=(F&&F.reason)||'진입 기준을 산출할 조건이 아닙니다';
+    x.font='10px Pretendard, sans-serif';
+    const tw=x.measureText(why).width+18;
+    const bx=PAD.l+4, by=h-PAD.b-20;
+    x.fillStyle='rgba(22,57,74,.92)';
+    if(x.roundRect){ x.beginPath(); x.roundRect(bx,by,Math.min(tw,w-PAD.l-PAD.r-8),18,3); x.fill(); }
+    else x.fillRect(bx,by,Math.min(tw,w-PAD.l-PAD.r-8),18);
+    x.fillStyle='#7CA0AC'; x.textBaseline='middle';
+    x.fillText('기준선 없음 · '+why,bx+8,by+9);
+    x.textBaseline='alphabetic';
+  }
 }
-function line(x,S,w,p,col,dash,label,blur){
+function line(x,S,w,p,col,dash,label,blur,prio){
   if(p<S.L||p>S.H) return;
   const y=S.Y(p);
   x.strokeStyle=col; x.lineWidth=blur?1.8:1.3; x.setLineDash(dash);
   if(blur) glow(x,col,blur);
   x.beginPath(); x.moveTo(PAD.l,y); x.lineTo(w-PAD.r,y); x.stroke();
   noGlow(x); x.setLineDash([]);
-  tag(x,label,PAD.l+4,y-7,col);
-  priceTag(x,w,y,p,col);
+  annoLine(y-7,label,p,col,prio??5);
 }
+/* 선 주석(왼쪽 이름표 / 오른쪽 가격표)을 모았다가 마지막에 한꺼번에 배치한다.
+   바로 그리면 서로 겹쳐 읽을 수 없게 되므로, 중요도 순으로 자리를 잡는다. */
+let ANNO=null;
+const annoReset=()=>{ANNO={left:[],right:[]}};
+function annoLine(y,label,price,col,prio){
+  if(label) ANNO.left.push({y,label,col,prio});
+  if(price!=null) ANNO.right.push({y,price,col,prio});
+}
+/** 겹치지 않는 y를 찾는다. 원래 위치에서 가장 가까운 자리로 밀어낸다. */
+function placeY(taken,y,h){
+  const fits=v=>!taken.some(t=>Math.abs(t-v)<h);
+  if(fits(y)){taken.push(y); return y;}
+  for(let d=h;d<=h*4;d+=h*0.55){
+    for(const v of [y-d,y+d]) if(fits(v)){taken.push(v); return v;}
+  }
+  return null;   // 자리를 못 찾으면 생략한다 (겹쳐 그리느니 안 그리는 편이 낫다)
+}
+function drawAnno(x,w,h){
+  const takenL=[], takenR=[];
+  for(const a of [...ANNO.right].sort((p,q)=>p.prio-q.prio)){
+    if(a.y<PAD.t-4||a.y>h-PAD.b+4) continue;
+    const y=placeY(takenR,a.y,17);
+    if(y==null) continue;
+    if(a.axis){
+      x.fillStyle=a.col; x.font='10px IBM Plex Mono'; x.textBaseline='middle';
+      x.fillText(fmt(a.price),w-PAD.r+6,y);
+    } else priceTag(x,w,y,a.price,a.col,a.fg);
+  }
+  for(const a of [...ANNO.left].sort((p,q)=>p.prio-q.prio)){
+    if(a.y<PAD.t+2||a.y>h-PAD.b) continue;
+    const y=placeY(takenL,a.y,12);
+    if(y!=null){ x.fillStyle=a.col; x.font='9px IBM Plex Mono';
+      x.textBaseline='alphabetic'; x.fillText(a.label,PAD.l+4,y); }
+  }
+}
+
 /* 오른쪽 축에 붙는 가격 태그. 어느 선이 어떤 가격인지 바로 읽히게 한다. */
 function priceTag(x,w,y,price,bg,fg){
   const t=fmt(price), fs=10;
