@@ -328,8 +328,6 @@ button.ghost:hover{color:var(--foam);border-color:var(--brass-dim)}
       <span class="zoom">
         <button id="zOut" aria-label="축소" title="축소">−</button>
         <button id="zIn" aria-label="확대" title="확대">+</button>
-        <button id="pzOut" aria-label="가격 간격 좁게" title="가격 간격 좁게">⌄</button>
-        <button id="pzIn" aria-label="가격 간격 넓게" title="가격 간격 넓게">⌃</button>
         <button id="zRst" aria-label="전체 보기" title="전체 보기 · 가격 간격 초기화" style="width:auto;padding:0 7px;font-size:9px">전체</button>
         <button id="pv" aria-pressed="true" title="직전 파동 표시" style="width:auto;padding:0 7px;font-size:9px">직전</button>
         <span id="zLab"></span>
@@ -2559,6 +2557,12 @@ function zoomLabel(){
   cv.addEventListener('wheel',e=>{
     if(!state.vp) return;
     e.preventDefault();
+    const r=cv.getBoundingClientRect();
+    // Shift를 누르거나 가격축 위에서 굴리면 가격 간격을 조절한다
+    if(e.shiftKey || e.clientX > r.right - PAD.r - 10){
+      pzSet(state.vz*(e.deltaY<0?1.12:1/1.12));
+      return;
+    }
     vpZoom(e.deltaY<0?1.18:1/1.18, rel(e));
     zoomLabel();
   },{passive:false});
@@ -2567,15 +2571,29 @@ function zoomLabel(){
   let drag=null;
   cv.addEventListener('pointerdown',e=>{
     if(e.pointerType==='touch') return;
-    drag={x:e.clientX,s:state.vp?.s??0,e:state.vp?.e??0};
+    const r=cv.getBoundingClientRect();
+    // 오른쪽 가격축 위에서 시작하면 세로(가격) 배율 조절
+    const onAxis = e.clientX > r.right - PAD.r - 10;
+    drag={x:e.clientX,y:e.clientY,s:state.vp?.s??0,e:state.vp?.e??0,
+          axis:onAxis,vz:state.vz};
     cv.classList.add('drag'); cv.setPointerCapture(e.pointerId);
   });
   cv.addEventListener('pointermove',e=>{
     if(!drag||!state.vp) return;
+    if(drag.axis){
+      const dy=drag.y-e.clientY;
+      state.vz=Math.max(0.4,Math.min(6,drag.vz*Math.exp(dy/160)));
+      redraw(); zoomLabel(); return;
+    }
     const r=cv.getBoundingClientRect();
     const bars=((drag.x-e.clientX)/(r.width-PAD.l-PAD.r))*(drag.e-drag.s);
     state.vp.s=drag.s+bars; state.vp.e=drag.e+bars;
     vpClamp(); redraw(); zoomLabel();
+  });
+  cv.addEventListener('pointermove',e=>{
+    if(drag||e.pointerType==='touch') return;
+    const r=cv.getBoundingClientRect();
+    cv.style.cursor = e.clientX > r.right - PAD.r - 10 ? 'ns-resize' : '';
   });
   const endDrag=()=>{ drag=null; cv.classList.remove('drag'); };
   cv.addEventListener('pointerup',endDrag);
@@ -2585,15 +2603,24 @@ function zoomLabel(){
   let touch=null;
   const dist=t=>Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
   const mid=t=>(t[0].clientX+t[1].clientX)/2;
+  const sepX=t=>Math.abs(t[0].clientX-t[1].clientX);
+  const sepY=t=>Math.abs(t[0].clientY-t[1].clientY);
 
   cv.addEventListener('touchstart',e=>{
     if(!state.vp) return;
     const t=[...e.touches];
     if(t.length===2){
       e.preventDefault();
-      touch={mode:'pinch',d:dist(t),m:mid(t),s:state.vp.s,e:state.vp.e};
+      touch={mode:'pinch',d:dist(t),m:mid(t),s:state.vp.s,e:state.vp.e,
+             dx:sepX(t),dy:sepY(t),vz:state.vz};
     }else if(t.length===1){
-      touch={mode:'pan',x:t[0].clientX,s:state.vp.s,e:state.vp.e};
+      // 오른쪽 가격축 영역에서 시작한 한 손가락 드래그 = 가격 간격 조절
+      const r=cv.getBoundingClientRect();
+      if(t[0].clientX > r.right - PAD.r - 10){
+        touch={mode:'vscale',y:t[0].clientY,vz:state.vz};
+      }else{
+        touch={mode:'pan',x:t[0].clientX,s:state.vp.s,e:state.vp.e};
+      }
     }
   },{passive:false});
 
@@ -2603,13 +2630,27 @@ function zoomLabel(){
     const iw=r.width-PAD.l-PAD.r;
     if(touch.mode==='pinch'&&t.length===2){
       e.preventDefault();
-      const d=dist(t); if(touch.d<=0) return;
-      const w0=touch.e-touch.s;
-      const nw=Math.max(MIN_BARS,Math.min(state.candles.length,w0*(touch.d/d)));
-      const anchor=Math.max(0,Math.min(1,(touch.m-r.left-PAD.l)/iw));
-      const pivot=touch.s+w0*anchor;
-      state.vp.s=pivot-nw*anchor; state.vp.e=state.vp.s+nw;
-      vpClamp(); redraw(); zoomLabel();
+      // 손가락을 좌우로 벌리면 시간축, 위아래로 벌리면 가격축이 늘어난다.
+      // 두 축을 따로 계산해 대각선으로 벌려도 자연스럽게 반응한다.
+      const dx=sepX(t), dy=sepY(t);
+      if(touch.dx>4&&dx>4){
+        const w0=touch.e-touch.s;
+        const nw=Math.max(MIN_BARS,Math.min(state.candles.length,w0*(touch.dx/dx)));
+        const anchor=Math.max(0,Math.min(1,(touch.m-r.left-PAD.l)/iw));
+        const pivot=touch.s+w0*anchor;
+        state.vp.s=pivot-nw*anchor; state.vp.e=state.vp.s+nw;
+        vpClamp();
+      }
+      if(touch.dy>4&&dy>4){
+        state.vz=Math.max(0.4,Math.min(6,touch.vz*(dy/touch.dy)));
+      }
+      redraw(); zoomLabel();
+    }else if(touch.mode==='vscale'&&t.length===1){
+      e.preventDefault();
+      // 위로 끌면 벌어지고, 아래로 끌면 눌린다
+      const dy=touch.y-t[0].clientY;
+      state.vz=Math.max(0.4,Math.min(6,touch.vz*Math.exp(dy/160)));
+      redraw(); zoomLabel();
     }else if(touch.mode==='pan'&&t.length===1){
       const bars=((touch.x-t[0].clientX)/iw)*(touch.e-touch.s);
       // 세로 스크롤을 방해하지 않도록 가로 이동이 뚜렷할 때만 가로채기
@@ -2628,8 +2669,6 @@ function zoomLabel(){
 
   $('zIn').onclick=()=>{vpZoom(1.4);zoomLabel()};
   $('zOut').onclick=()=>{vpZoom(1/1.4);zoomLabel()};
-  $('pzIn').onclick=()=>{pzSet(state.vz*1.25)};
-  $('pzOut').onclick=()=>{pzSet(state.vz/1.25)};
   $('zRst').onclick=()=>{vpInit(true);state.vz=1;redraw();zoomLabel()};
 })();
 
