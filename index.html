@@ -1640,7 +1640,21 @@ function detectDeveloping(candles, pivots, opts = {}) {
         dir, pivots: seg, points: P,
         waves: Object.fromEntries(w.map((v, i) => ['w' + (i + 1), v])),
         completed, currentWave, inProgress: tentative,
-        invalidation: P[0],
+        // 무효화선은 "지금 진행 중인 파동이 깨지는 선"이어야 실전에서 쓸 수 있다.
+        // 항상 0번 저점을 쓰면 4파·5파 구간에서 터무니없이 멀어진다.
+        //   2파 진행 → 0번 침범 시 폐기
+        //   3파 진행 → 2파 저점 침범 시 폐기
+        //   4파 진행 → 1파 고점 침범 시 폐기 (비중첩 규칙)
+        //   5파 진행 → 4파 저점 침범 시 폐기
+        invalidation: (currentWave === 4 && m >= 5) ? P[1]
+                    : (currentWave === 5 && m >= 6) ? P[4]
+                    : (currentWave === 3 && m >= 4) ? P[2]
+                    : P[0],
+        invalidationBase: P[0],
+        invalidationBasis: (currentWave === 4 && m >= 5) ? '1파 고점(비중첩 규칙)'
+                         : (currentWave === 5 && m >= 6) ? '4파 저점'
+                         : (currentWave === 3 && m >= 4) ? '2파 저점'
+                         : '구조 시작점',
         // 잠정 피벗은 현재 극점이므로 그 자체가 최신이다.
         // 확정 피벗으로 끝나는 구조만 경과 봉 수를 따진다.
         barsSince: tentative ? 0 : candles.length - 1 - seg[m - 1].index
@@ -1683,10 +1697,11 @@ function developingFrame(dev) {
     // 이것까지 감추면 "지금 이 해석이 언제 깨지는가"를 볼 수 없게 된다.
     return {
       available: false,
-      invalidation: P[0],
-      invalidationNote: up
+      invalidation: dev.invalidation,
+      invalidationNote: (up
         ? '종가가 이 선 아래로 내려가면 이 상승 카운트는 폐기'
-        : '종가가 이 선 위로 올라가면 이 하락 카운트는 폐기',
+        : '종가가 이 선 위로 올라가면 이 하락 카운트는 폐기')
+        + (dev.invalidationBasis ? ` · 기준: ${dev.invalidationBasis}` : ''),
       reason: dev.currentWave >= 4
         ? `이미 ${dev.currentWave >= 6 ? '충격파가 끝난' : dev.currentWave + '파'} 구간입니다. 3파 진입 자리는 지났습니다 (무효화선만 표시)`
         : '아직 2파 되돌림이 끝나지 않아 진입 기준을 정할 수 없습니다 (무효화선만 표시)'
@@ -2378,13 +2393,15 @@ function drawPrice(){
     const R2=6.5;
     P.forEach((p,i)=>{
       if(!pl[i]) return;
-      const px=S.X(p.index), py=S.Y(p.price);
+      const px=Math.max(PAD.l+R2+1, Math.min(w-PAD.r-R2-1, S.X(p.index)));
+      const py=S.Y(p.price);
       const above=p.type==='H';
       let ly=above?py-14:py+14;
       for(let g=0;g<14;g++){
         if(!placedAll.some(q=>Math.abs(q.x-px)<q.r+R2+3&&Math.abs(q.y-ly)<q.r+R2+3)) break;
         ly+=above?-(R2*2.4):(R2*2.4);
       }
+      ly=Math.max(PAD.t+R2+1, Math.min(h-PAD.b-R2-1, ly));
       placedAll.push({x:px,y:ly,r:R2});
       x.strokeStyle='rgba(110,138,122,.75)'; x.lineWidth=1;
       x.beginPath(); x.moveTo(px,py); x.lineTo(px,ly+(above?R2-1:-(R2-1))); x.stroke();
@@ -2434,7 +2451,10 @@ function drawPrice(){
     const R=8.5;
     P.forEach((p,i)=>{
       if(!labels[i]) return;
-      const px=S.X(p.index), py=S.Y(p.price);
+      // 마지막 봉의 잠정 피벗은 x가 차트 오른쪽 끝에 붙어 가격축 아래로 밀려나
+      // 마커가 잘려 보이지 않는 일이 있다. 그리기 영역 안으로 붙잡아 둔다.
+      const px=Math.max(PAD.l+R+1, Math.min(w-PAD.r-R-1, S.X(p.index)));
+      const py=S.Y(p.price);
       const above=p.type==='H';
       let ly=above?py-18:py+18;
       // 이미 놓인 라벨과 겹치면 스템을 더 늘려 비켜 놓는다
@@ -2443,6 +2463,8 @@ function drawPrice(){
         if(!hit) break;
         ly+=above?-(R*2.4):(R*2.4);
       }
+      // 비켜 놓다가 화면 밖으로 나가면 아예 안 보이므로 세로도 가둔다
+      ly=Math.max(PAD.t+R+1, Math.min(h-PAD.b-R-1, ly));
       placedAll.push({x:px,y:ly,r:R});
 
       /* 측량 표지 — 스템 + 원형 마커 */
