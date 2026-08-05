@@ -1338,10 +1338,21 @@ function analyzeFull(candles, opts = {}) {
   const alternate = pool[1] ?? null;
 
   // 진행 중 구조는 항상 계산한다. 실시간 끝단에서는 완성된 카운트보다 이쪽이 중요하다.
-  const developing = detectDeveloping(candles, base.pivots, opts);
+  let developing = detectDeveloping(candles, base.pivots, opts);
+  let devPivots = base.pivots;
+  // [감도 적응] 기본 임계(ATR×3)로 진행 중 구조가 안 잡히면 단계적으로 민감도를 올린다.
+  // 넓은 구간을 볼수록 임계가 커져 최근 스윙이 피벗으로 등록되지 않고,
+  // 그 결과 현재가 근처가 아니라 한참 전 구조만 남는 문제를 막는다.
+  if (!developing) {
+    for (const m of [2.2, 1.6, 1.2]) {
+      const p2 = detectPivots(candles, m, opts.atrPeriod ?? 14);
+      const d2 = detectDeveloping(candles, p2, opts);
+      if (d2) { developing = d2; devPivots = p2; developing.mult = m; break; }
+    }
+  }
   // 직전에 완료된 구조 — 지금 흐름이 어디서 출발했는지 맥락을 준다
   const previous = developing
-    ? detectPrevious(candles, base.pivots, developing.pivots[0].index, opts)
+    ? detectPrevious(candles, devPivots, developing.pivots[0].index, opts)
     : null;
 
   if (!primary) return {
@@ -1788,6 +1799,8 @@ function interpret(candles, result, opts = {}) {
       headline = `${dirWord} ${n}파가 진행 중으로 보입니다`;
       stageLabel = `${n}파 전개 중`;
       stageText = `${D.completed}개 파동이 확인되었고, 지금은 ${n}파가 만들어지는 중입니다. ${D.note}`;
+      // 기본 임계로는 안 잡혀 민감도를 올려 찾은 구조라면 신뢰도를 낮게 안내한다
+      if (D.mult) stageText += ` 다만 이 구조는 작은 스윙까지 보는 민감도(ATR×${D.mult})에서 잡힌 것이라, 큰 흐름의 파동보다 신뢰도는 낮게 보는 것이 안전합니다.`;
 
       if (n === 3) {
         watch.push('3파는 거래량이 가장 많아야 정상입니다. 거래량이 따라오지 않으면 카운트를 의심해야 합니다.');
