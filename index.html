@@ -328,7 +328,9 @@ button.ghost:hover{color:var(--foam);border-color:var(--brass-dim)}
       <span class="zoom">
         <button id="zOut" aria-label="축소" title="축소">−</button>
         <button id="zIn" aria-label="확대" title="확대">+</button>
-        <button id="zRst" aria-label="전체 보기" title="전체 보기" style="width:auto;padding:0 7px;font-size:9px">전체</button>
+        <button id="pzOut" aria-label="가격 간격 좁게" title="가격 간격 좁게">⌄</button>
+        <button id="pzIn" aria-label="가격 간격 넓게" title="가격 간격 넓게">⌃</button>
+        <button id="zRst" aria-label="전체 보기" title="전체 보기 · 가격 간격 초기화" style="width:auto;padding:0 7px;font-size:9px">전체</button>
         <button id="pv" aria-pressed="true" title="직전 파동 표시" style="width:auto;padding:0 7px;font-size:9px">직전</button>
         <span id="zLab"></span>
       </span>
@@ -517,7 +519,27 @@ function detectPivots(candles, mult = 3, atrPeriod = 14) {
       else { if (candles[i].l < ext) { ext = candles[i].l; extI = i; } }
     }
     if (extI > last.index) {
-      confirmed.push({ index: extI, price: ext, type: wantHigh ? 'H' : 'L', tentative: true });
+      // [구조 확인] 되돌림 극점 이후 가격이 직전 확정 피벗을 넘어섰다면,
+      // ATR 임계나 minGap 삭제와 무관하게 그 되돌림은 끝난 것으로 본다.
+      // 엘리어트에서 1파 고점 돌파는 2파 종료의 구조적 확인 신호다.
+      let broke = false;
+      let brkExt = wantHigh ? Infinity : -Infinity;
+      let brkI = extI;
+      for (let i = extI + 1; i < n; i++) {
+        if (wantHigh) {                        // 잠정 = 고점 → 반대(저점) 추적
+          if (candles[i].l < brkExt) { brkExt = candles[i].l; brkI = i; }
+          if (candles[i].c < last.price) broke = true;   // 종가 기준 돌파
+        } else {                               // 잠정 = 저점 → 반대(고점) 추적
+          if (candles[i].h > brkExt) { brkExt = candles[i].h; brkI = i; }
+          if (candles[i].c > last.price) broke = true;   // 종가 기준 돌파
+        }
+      }
+      if (broke && brkI > extI) {
+        confirmed.push({ index: extI, price: ext, type: wantHigh ? 'H' : 'L' });
+        confirmed.push({ index: brkI, price: brkExt, type: wantHigh ? 'L' : 'H', tentative: true });
+      } else {
+        confirmed.push({ index: extI, price: ext, type: wantHigh ? 'H' : 'L', tentative: true });
+      }
     }
   }
   return confirmed;
@@ -1468,7 +1490,9 @@ function detectDeveloping(candles, pivots, opts = {}) {
         if (seg[k].type === seg[k - 1].type) { ok = false; break; }
         // 마지막 다리는 지금 형성 중이라 짧은 것이 정상이므로 길이 검사에서 제외한다
         const formingLeg = k === m - 1 && seg[k].tentative;
-        if (!formingLeg && seg[k].index - seg[k - 1].index < minLeg) { ok = false; break; }
+        // 돌파로 확인된 되돌림(2파·4파)은 1봉짜리여도 구조적으로 유효하다
+        const brokenOutLeg = k === m - 2 && seg[m - 1].tentative;
+        if (!formingLeg && !brokenOutLeg && seg[k].index - seg[k - 1].index < minLeg) { ok = false; break; }
       }
       if (!ok) continue;
 
@@ -1919,7 +1943,7 @@ const TFS = [['1h','1시간'],['4h','4시간'],['1d','일봉'],['1w','주봉']];
 
 const $ = id => document.getElementById(id);
 const state = { candles:[], result:null, interp:null, view:'primary',
-  sym:'BTCUSDT', tf:'4h', vp:null, showPrev:true, align:null };
+  sym:'BTCUSDT', tf:'4h', vp:null, vz:1, showPrev:true, align:null };
 
 /* ---------- 뷰포트: 핀치 줌 / 팬 ----------
  * vp = {s,e} 가시 캔들 인덱스 구간(반개구간). 세 차트가 같은 구간을 공유한다.
@@ -1944,6 +1968,11 @@ function vpClamp(){
   if(v.e>n){ v.e=n; v.s=Math.max(0,n-w); }
   if(v.e-v.s<MIN_BARS){ v.e=Math.min(n,v.s+MIN_BARS); v.s=Math.max(0,v.e-MIN_BARS); }
   v._n=n;
+}
+/* 세로(가격) 배율 설정 — 0.4배 ~ 6배로 제한 */
+function pzSet(z){
+  state.vz=Math.max(0.4,Math.min(6,z));
+  redraw(); zoomLabel();
 }
 /* anchor(0~1 화면 비율) 지점을 고정한 채 배율 factor로 확대/축소 */
 function vpZoom(factor, anchor=0.5){
@@ -2018,12 +2047,19 @@ function prep(cv){
 const PAD={l:8,r:74,t:14,b:10};
 
 /* 전역 캔들 인덱스를 화면 x좌표로 매핑한다(가시 구간 기준). */
-function scales(w,h,lo,hi){
+function scales(w,h,lo,hi,vz){
   const v=state.vp||{s:0,e:state.candles.length};
   const span=Math.max(1,v.e-v.s);
   const iw=w-PAD.l-PAD.r, ih=h-PAD.t-PAD.b;
   const pad=(hi-lo)*0.07||1;
-  const L=lo-pad, H=hi+pad;
+  let L=lo-pad, H=hi+pad;
+  // 세로(가격) 배율 — 중앙을 고정한 채 표시 구간을 좁히거나 넓힌다.
+  // vz>1이면 가격 간격이 벌어져 캔들 몸통이 커지고, vz<1이면 눌려서 전체 흐름이 보인다.
+  const z=vz||1;
+  if(z!==1){
+    const mid=(L+H)/2, half=(H-L)/2/z;
+    L=mid-half; H=mid+half;
+  }
   return {
     X:i=>PAD.l+((i-v.s)/span)*iw+iw/span/2,
     Y:p=>PAD.t+(1-(p-L)/(H-L))*ih,
@@ -2074,7 +2110,7 @@ function drawPrice(){
       if(p<lo)lo=p; if(p>hi)hi=p;
     }
   }
-  const S=scales(w,h,lo,hi);
+  const S=scales(w,h,lo,hi,state.vz);
   annoReset();
 
   /* 등심선 격자 — 해도의 수심 등고선 */
@@ -2458,7 +2494,8 @@ function renderInterp(){
 /* ---------- 줌 / 팬 입력 ---------- */
 function zoomLabel(){
   const v=state.vp;
-  $('zLab').textContent = v ? Math.round(v.e-v.s)+'봉' : '';
+  const vz=state.vz||1;
+  $('zLab').textContent = (v ? Math.round(v.e-v.s)+'봉' : '') + (vz!==1 ? ' · ×'+vz.toFixed(1) : '');
 }
 (function bindZoom(){
   const cv=$('cPrice');
@@ -2538,7 +2575,9 @@ function zoomLabel(){
 
   $('zIn').onclick=()=>{vpZoom(1.4);zoomLabel()};
   $('zOut').onclick=()=>{vpZoom(1/1.4);zoomLabel()};
-  $('zRst').onclick=()=>{vpInit(true);redraw();zoomLabel()};
+  $('pzIn').onclick=()=>{pzSet(state.vz*1.25)};
+  $('pzOut').onclick=()=>{pzSet(state.vz/1.25)};
+  $('zRst').onclick=()=>{vpInit(true);state.vz=1;redraw();zoomLabel()};
 })();
 
 /* ---------- 종목 목록 / 검색 ----------
