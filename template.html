@@ -1554,10 +1554,11 @@ function renderFrame(R){
   const up=F.direction==='long_candidate';
   const zLo=Math.min(F.entryZone.from,F.entryZone.to), zHi=Math.max(F.entryZone.from,F.entryZone.to);
   const stale=F.entryStale?' <span class="stale">시점 경과</span>':'';
+  const reached=F.targetReached?' <span class="stale">도달</span>':'';
   const rows=[
     ['방향',up?'상승 3파 후보':'하락 3파 후보',up?'rise':'fall'],
     ['진입존',fmt(zLo)+' ~ '+fmt(zHi)+stale],
-    ['목표 1 (1.618)',fmt(F.target1),'brass'],
+    ['목표 1 (1.618)',fmt(F.target1)+reached,'brass'],
     ['목표 2 (2.618)',fmt(F.target2)],
     ['무효화선',fmt(F.invalidation)+
       (F.invalidationBasis?` <span style="opacity:.55;font-size:11px">(${F.invalidationBasis})</span>`:''),
@@ -1578,7 +1579,10 @@ function renderFrame(R){
      · 손절 ${fmt(B.stop)} · 목표 ${fmt(B.target)}<br>
      감수 ${fmt(B.risk)} 대비 기대 ${fmt(B.reward)}</p>`:'';
 
-  const warn=F.zoneNote
+  const warn=F.targetReached
+    ?`<p class="fwarn">현재가가 목표 1을 이미 지났습니다. 아래 진입존과 손익비는
+        새로 들어가기 위한 값이 아니라 이 카운트의 출발점을 보여주는 기록입니다.</p>`
+    :F.zoneNote
     ?`<p class="fwarn">${F.zoneNote}.</p>`
     :F.entryStale
     ?`<p class="fwarn">현재가가 진입존을 벗어났습니다. 위 손익비는 지금 들어갈 때의 값이며,

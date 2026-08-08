@@ -1544,9 +1544,16 @@ export function developingFrame(dev, candles = null, opts = {}) {
   const hits = conf ? conf.hits : 0;
   const volVerified = !!(conf && conf.verified);
 
-  const viable = rr >= 1.5 && !tightStop;
+  /* 현재가가 목표1을 이미 넘었다면 이 프레임은 진입 자리가 아니라
+     결과가 나온 자리다. 손익비만 낮게 표시하면 "자리 아님"으로만 읽혀,
+     목표가 달성된 사실 자체가 묻힌다. */
+  const targetReached = price != null && (up ? price >= target1 : price <= target1);
+
+  const viable = rr >= 1.5 && !tightStop && !targetReached;
   let verdict;
-  if (!viable) {
+  if (targetReached) {
+    verdict = `목표 1(${target1.toFixed(2)})을 이미 지났습니다 — 새로 들어갈 자리가 아니라 이익 실현과 목표 2 연장을 저울질할 구간`;
+  } else if (!viable) {
     verdict = tightStop
       ? `손절폭이 ${stopDistPct.toFixed(2)}%로 지나치게 좁음 — 노이즈에 먼저 걸릴 자리`
       : '손익비 1.5 미만 — 자리 아님';
@@ -1562,7 +1569,7 @@ export function developingFrame(dev, candles = null, opts = {}) {
     available: true,
     direction: up ? 'long_candidate' : 'short_candidate',
     entryZone: { from: zLo, to: zHi },
-    zoneValid, zoneNote,
+    zoneValid, zoneNote, targetReached,
     entry, entryBasis, entryStale, entryPending,
     price,
     target1, target2,
@@ -2041,7 +2048,13 @@ export function interpret(candles, result, opts = {}) {
     const toInv = ((ctx.price - F.invalidation) / ctx.price) * 100;
     const toT1 = ((F.target1 - ctx.price) / ctx.price) * 100;
     facts.push({ k: '무효화선까지', v: toInv, type: 'pct_abs', note: '이만큼 움직이면 해석 폐기' });
-    facts.push({ k: '목표1까지', v: toT1, type: 'pct_abs' });
+    /* 목표를 이미 넘어선 상태를 절대값으로 표시하면 "아직 남았다"로 읽힌다.
+       도달과 미도달은 뜻이 정반대이므로 부호를 살려야 한다. */
+    if (F.targetReached) {
+      facts.push({ k: '목표1 대비', v: -toT1, type: 'pct_abs', note: '이미 초과 달성' });
+    } else {
+      facts.push({ k: '목표1까지', v: toT1, type: 'pct_abs' });
+    }
 
     const B = F.rrBasis;
     reading.push({
@@ -2052,6 +2065,9 @@ export function interpret(candles, result, opts = {}) {
         + (B ? ` 계산 기준은 진입 ${B.entry.toFixed(2)}(${B.entryBasis}) · 손절 ${B.stop.toFixed(2)} · 목표 ${B.target.toFixed(2)}입니다.` : ''),
       tone: F.riskReward >= 1.5 ? 'good' : 'weak'
     });
+    if (F.targetReached) {
+      caution.push(`목표 1(${F.target1.toFixed(2)})을 이미 지난 상태입니다. 표에 남아 있는 진입존과 손익비는 이 자리에 새로 들어가기 위한 값이 아니라, 이 카운트가 어디서 시작했는지를 보여주는 기록으로 읽으세요.`);
+    }
     if (F.zoneNote) {
       caution.push(F.zoneNote + '. 이럴 때는 되돌림을 기다리기보다 카운트가 계속 유효한지만 지켜보는 편이 낫습니다.');
     } else if (F.entryStale) {

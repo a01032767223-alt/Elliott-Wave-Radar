@@ -139,3 +139,13 @@ test('표시 손익비는 항상 재현 가능하다 (여러 시나리오)', () 
     }
   }
 });
+
+test('목표를 이미 지났으면 진입 자리로 제시하지 않는다', () => {
+  const c = makeDeveloping({ volMul: 2.0, overshoot: 40 });   // 목표 위로 크게 오버슛
+  const R = analyzeFull(c, { mult: 2.2 });
+  const F = R.frame;
+  if (F && F.available && F.targetReached) {
+    assert.equal(F.viable, false, '목표 달성 후를 진입 가능으로 두면 안 된다');
+    assert.match(F.verdict, /목표 1/);
+  }
+});
