@@ -42,7 +42,7 @@ writeFileSync(`${OUT}/manifest.json`, JSON.stringify({
 }, null, 2));
 
 /* 서비스워커 — 앱 셸만 캐시, 시세는 항상 네트워크 우선 */
-writeFileSync(`${OUT}/sw.js`, `const C='ewr-v5';
+writeFileSync(`${OUT}/sw.js`, `const C='ewr-v6';
 const SHELL=['./','./index.html','./manifest.json'];
 self.addEventListener('install',e=>{
   e.waitUntil(caches.open(C).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()));

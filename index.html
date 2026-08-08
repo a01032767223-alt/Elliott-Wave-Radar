@@ -1008,15 +1008,25 @@ function fibExtensions(origin, pivot, start, ratios = FIB_EXTENSION) {
  * 특정 가격이 어떤 피보 레벨에 근접한지 판정. tolerance는 비율(기본 1%).
  * 반환: { hit:boolean, ratio, price, distPct }
  */
-function nearestFib(price, levels, tolerance = 0.01) {
+/**
+ * 가장 가까운 피보 되돌림 수준을 찾는다.
+ *
+ * span(파동 폭)을 넘기면 거리를 파동 폭 대비로 잰다. 이것이 옳은 기준이다.
+ * 예전에는 거리를 가격 대비로 쟀는데, 6만 달러대 자산에서 1.5% 허용오차는
+ * 900달러를 뜻한다. 파동 폭이 1,500달러라면 어느 되돌림 수준이든 "안착"으로
+ * 통과해 버려, 검증이 사실상 무력화된다.
+ */
+function nearestFib(price, levels, tolerance = 0.01, span = null) {
+  const scale = (span != null && Math.abs(span) > 0) ? Math.abs(span) : null;
   let best = null;
   for (const lv of levels) {
     if (!(lv.price > 0)) continue;
-    const distPct = Math.abs(price - lv.price) / lv.price;
+    const denom = scale ?? lv.price;
+    const distPct = Math.abs(price - lv.price) / denom;
     if (!best || distPct < best.distPct) best = { ...lv, distPct };
   }
   if (!best) return { hit: false };
-  return { hit: best.distPct <= tolerance, ...best };
+  return { hit: best.distPct <= tolerance, basis: scale ? 'span' : 'price', ...best };
 }
 
 /* ---------- RSI ---------- */
@@ -1126,14 +1136,16 @@ function confluence(candles, count, opts = {}) {
   let fibOk = false, fibDetail = null;
   if (count.kind === 'impulse' && P.length >= 6) {
     const levels = fibRetracements(P[0], P[1]);
-    const n = nearestFib(P[2], levels, tol);
+    const span = P[1] - P[0];
+    const n = nearestFib(P[2], levels, tol, span);
+    const actual = Math.abs(span) > 0 ? Math.abs(P[1] - P[2]) / Math.abs(span) : 0;
     fibOk = n.hit && n.ratio >= 0.382 && n.ratio <= 0.786;
     fibDetail = n;
     if (fibOk) notes.push(`2파가 피보 ${(n.ratio * 100).toFixed(1)}% 되돌림에 안착`);
-    else notes.push('2파 되돌림이 전형적 피보 구간과 어긋남');
+    else notes.push(`2파 되돌림 실측 ${(actual * 100).toFixed(1)}% — 전형적 피보 구간과 어긋남`);
   } else if (count.kind === 'correction' && P.length >= 4) {
     const levels = fibRetracements(P[0], P[1]);
-    const n = nearestFib(P[2], levels, tol);
+    const n = nearestFib(P[2], levels, tol, P[1] - P[0]);
     fibOk = n.hit;
     fibDetail = n;
     notes.push(fibOk ? `B파가 피보 ${(n.ratio * 100).toFixed(1)}% 되돌림` : 'B파 피보 정합성 낮음');
@@ -1839,15 +1851,22 @@ function developingConfluence(candles, dev, opts = {}) {
 
   /* 1) 2파가 전형적 피보 되돌림 구간(38.2~78.6%)에 안착했는가 — 40점 */
   const levels = fibRetracements(P[0], P[1]);
-  const n = nearestFib(P[2], levels, tol);
-  const span = Math.abs(P[1] - P[0]);
-  const actual = span > 0 ? Math.abs(P[1] - P[2]) / span : 0;
+  const span = P[1] - P[0];
+  const n = nearestFib(P[2], levels, tol, span);
+  const spanAbs = Math.abs(span);
+  const actual = spanAbs > 0 ? Math.abs(P[1] - P[2]) / spanAbs : 0;
   const fibOk = n.hit && n.ratio >= 0.382 && n.ratio <= 0.786;
+  /* 2파가 1파를 거의 다 되돌리면 규칙상 위반은 아니지만(100% 미만),
+     2파 저점이 구조 시작점에 붙어 카운트가 매우 취약해진다.
+     두 무효화선이 사실상 같은 자리가 되므로 이 사실을 반드시 알려야 한다. */
+  const deep = actual >= 0.9 && actual < 1;
   items.push({
     key: 'fib', label: '2파 피보 되돌림', weight: 40, ok: fibOk,
     detail: fibOk
-      ? `${(n.ratio * 100).toFixed(1)}% 구간에 안착`
-      : `실측 ${(actual * 100).toFixed(1)}% — 전형 구간(38.2~78.6%) 밖`
+      ? `실측 ${(actual * 100).toFixed(1)}% — ${(n.ratio * 100).toFixed(1)}% 수준에 안착 (파동 폭 대비 오차 ${(n.distPct * 100).toFixed(1)}%)`
+      : (deep
+        ? `실측 ${(actual * 100).toFixed(1)}% — 1파를 거의 다 되돌렸습니다. 규칙 위반은 아니지만 카운트가 매우 취약합니다`
+        : `실측 ${(actual * 100).toFixed(1)}% — 전형 구간(38.2~78.6%) 밖`)
   });
 
   /* 2) 3파 거래량 우위 — 40점. 이 앱에서 가장 오래 빠져 있던 검증이다 */
@@ -1874,6 +1893,8 @@ function developingConfluence(candles, dev, opts = {}) {
   const hits = items.filter(i => i.ok).length;
   return {
     items, hits, total: items.length, score,
+    retracement: +(actual * 100).toFixed(1),
+    deepRetracement: deep,
     verified: !!(vol && vol.ok),
     notes: items.map(i => `${i.label} — ${i.detail}`)
   };
@@ -2482,6 +2503,13 @@ function interpret(candles, result, opts = {}) {
     facts.push({ k: '무효화선까지', v: toInv, type: 'pct_abs', note: '이만큼 움직이면 해석 폐기' });
     /* 목표를 이미 넘어선 상태를 절대값으로 표시하면 "아직 남았다"로 읽힌다.
        도달과 미도달은 뜻이 정반대이므로 부호를 살려야 한다. */
+    if (F.invalidationHard != null && F.invalidation != null) {
+      const gap = Math.abs(F.invalidation - F.invalidationHard);
+      const gapPct = F.invalidation > 0 ? (gap / F.invalidation) * 100 : 0;
+      if (gapPct < 0.2) {
+        caution.push(`카운트 무효화선(${F.invalidation.toFixed(2)})과 구조 무효화선(${F.invalidationHard.toFixed(2)})이 ${gap.toFixed(2)}밖에 떨어져 있지 않습니다. 2파가 1파를 거의 다 되돌렸다는 뜻이며, 이 자리가 깨지면 카운트와 구조가 한꺼번에 무너집니다.`);
+      }
+    }
     if (F.targetReached) {
       facts.push({ k: '목표1 대비', v: -toT1, type: 'pct_abs', note: '이미 초과 달성' });
     } else {
@@ -2497,6 +2525,13 @@ function interpret(candles, result, opts = {}) {
         + (B ? ` 계산 기준은 진입 ${B.entry.toFixed(2)}(${B.entryBasis}) · 손절 ${B.stop.toFixed(2)} · 목표 ${B.target.toFixed(2)}입니다.` : ''),
       tone: F.riskReward >= 1.5 ? 'good' : 'weak'
     });
+    if (F.invalidationHard != null && F.invalidation != null) {
+      const gap = Math.abs(F.invalidation - F.invalidationHard);
+      const gapPct = F.invalidation > 0 ? (gap / F.invalidation) * 100 : 0;
+      if (gapPct < 0.2) {
+        caution.push(`카운트 무효화선(${F.invalidation.toFixed(2)})과 구조 무효화선(${F.invalidationHard.toFixed(2)})이 ${gap.toFixed(2)}밖에 떨어져 있지 않습니다. 2파가 1파를 거의 다 되돌렸다는 뜻이며, 이 자리가 깨지면 카운트와 구조가 한꺼번에 무너집니다.`);
+      }
+    }
     if (F.targetReached) {
       caution.push(`목표 1(${F.target1.toFixed(2)})을 이미 지난 상태입니다. 표에 남아 있는 진입존과 손익비는 이 자리에 새로 들어가기 위한 값이 아니라, 이 카운트가 어디서 시작했는지를 보여주는 기록으로 읽으세요.`);
     }
