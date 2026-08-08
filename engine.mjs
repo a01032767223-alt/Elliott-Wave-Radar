@@ -1,3 +1,8 @@
+/**
+ * Elliott Wave Radar 엔진
+ * build.mjs가 이 파일의 ENGINE_START~ENGINE_END 구간을 template.html에 주입한다.
+ */
+
 /*==ENGINE_START==*/
 /**
  * Elliott Wave Radar — 분석 엔진 (Phase 1)
@@ -95,7 +100,27 @@ export function detectPivots(candles, mult = 3, atrPeriod = 14) {
       else { if (candles[i].l < ext) { ext = candles[i].l; extI = i; } }
     }
     if (extI > last.index) {
-      confirmed.push({ index: extI, price: ext, type: wantHigh ? 'H' : 'L', tentative: true });
+      // [구조 확인] 되돌림 극점 이후 가격이 직전 확정 피벗을 넘어섰다면,
+      // ATR 임계나 minGap 삭제와 무관하게 그 되돌림은 끝난 것으로 본다.
+      // 엘리어트에서 1파 고점 돌파는 2파 종료의 구조적 확인 신호다.
+      let broke = false;
+      let brkExt = wantHigh ? Infinity : -Infinity;
+      let brkI = extI;
+      for (let i = extI + 1; i < n; i++) {
+        if (wantHigh) {                        // 잠정 = 고점 → 반대(저점) 추적
+          if (candles[i].l < brkExt) { brkExt = candles[i].l; brkI = i; }
+          if (candles[i].c < last.price) broke = true;   // 종가 기준 돌파
+        } else {                               // 잠정 = 저점 → 반대(고점) 추적
+          if (candles[i].h > brkExt) { brkExt = candles[i].h; brkI = i; }
+          if (candles[i].c > last.price) broke = true;   // 종가 기준 돌파
+        }
+      }
+      if (broke && brkI > extI) {
+        confirmed.push({ index: extI, price: ext, type: wantHigh ? 'H' : 'L' });
+        confirmed.push({ index: brkI, price: brkExt, type: wantHigh ? 'L' : 'H', tentative: true });
+      } else {
+        confirmed.push({ index: extI, price: ext, type: wantHigh ? 'H' : 'L', tentative: true });
+      }
     }
   }
   return confirmed;
@@ -105,7 +130,7 @@ export function detectPivots(candles, mult = 3, atrPeriod = 14) {
 // 인덱스가 겹치거나 너무 붙은 피벗은 제거한다.
 // (급등락 구간에서는 몇 봉 만에 임계값을 넘어 피벗이 뭉치는데,
 //  그런 미세 구조를 파동으로 세면 라벨이 한자리에 겹치고 해석도 무의미해진다)
-function dedupeAlternating(pivots, minGap = 2) {
+export function dedupeAlternating(pivots, minGap = 2) {
   const out = [];
   for (const p of pivots) {
     const last = out[out.length - 1];
@@ -356,7 +381,7 @@ export function scoreCorrection(cand) {
   return Math.min(100, score);
 }
 
-function near(v, target, tol) {
+export function near(v, target, tol) {
   return Math.abs(v - target) <= tol;
 }
 
@@ -894,16 +919,52 @@ export function analyzeFull(candles, opts = {}) {
   const alternate = pool[1] ?? null;
 
   // 진행 중 구조는 항상 계산한다. 실시간 끝단에서는 완성된 카운트보다 이쪽이 중요하다.
-  const developing = detectDeveloping(candles, base.pivots, opts);
+  let developing = detectDeveloping(candles, base.pivots, opts);
+  let devPivots = base.pivots;
+  // [감도 적응] 기본 임계(ATR×3)로 진행 중 구조가 안 잡히면 단계적으로 민감도를 올린다.
+  // 넓은 구간을 볼수록 임계가 커져 최근 스윙이 피벗으로 등록되지 않고,
+  // 그 결과 현재가 근처가 아니라 한참 전 구조만 남는 문제를 막는다.
+  if (!developing) {
+    for (const m of [2.2, 1.6, 1.2]) {
+      const p2 = detectPivots(candles, m, opts.atrPeriod ?? 14);
+      const d2 = detectDeveloping(candles, p2, opts);
+      if (d2) { developing = d2; devPivots = p2; developing.mult = m; break; }
+    }
+  }
+  // 충격파로 안 잡히면 진행 중 조정(A-B-C)을 본다.
+  // 조정 국면에서도 현재가 근처에 구조가 그려져야 한다.
+  if (!developing) {
+    for (const m of [3, 2.2, 1.6, 1.2]) {
+      const p2 = m === 3 ? base.pivots : detectPivots(candles, m, opts.atrPeriod ?? 14);
+      const d2 = detectDevelopingCorrection(candles, p2, opts);
+      if (d2) { developing = d2; devPivots = p2; if (m !== 3) developing.mult = m; break; }
+    }
+  }
   // 직전에 완료된 구조 — 지금 흐름이 어디서 출발했는지 맥락을 준다
   const previous = developing
-    ? detectPrevious(candles, base.pivots, developing.pivots[0].index, opts)
+    ? detectPrevious(candles, devPivots, developing.pivots[0].index, opts)
     : null;
+
+  /* [문맥 재해석] 0-1-2-3 충격파와 0-A-B-C 조정은 피벗 모양이 완전히 같다.
+     둘을 가르는 것은 직전 구조뿐이다 — 반대 방향 충격파가 막 끝났다면,
+     지금 움직임은 새 추세가 아니라 그것을 되돌리는 조정으로 보는 것이 엘리어트 원칙이다.
+     모양만 보고 무조건 1-2-3으로 세면 조정 국면에서 추세 진입 신호를 잘못 준다. */
+  if (developing && developing.kind !== 'correction' && developing.currentWave <= 3
+      && previous && previous.kind === 'impulse' && previous.dir !== developing.dir) {
+    const asCorr = detectDevelopingCorrection(candles, devPivots, opts);
+    if (asCorr && asCorr.dir === developing.dir
+        && asCorr.pivots.length === developing.pivots.length) {
+      asCorr.mult = developing.mult;
+      asCorr.reinterpreted = true;
+      asCorr.altCount = developing.currentWave;   // 대안: 새 추세 n파일 가능성
+      developing = asCorr;
+    }
+  }
 
   if (!primary) return {
     ...base, primary: null, alternate: null, confluence: null,
     developing, previous,
-    frame: developingFrame(developing),
+    frame: developingFrame(developing, candles, opts),
     lowSignificance, total: raw.length, finalScore: 0
   };
   const uncertain = !!(alternate &&
@@ -912,7 +973,7 @@ export function analyzeFull(candles, opts = {}) {
   // 진입 프레임은 오직 진행 중 구조에서만 만든다.
   // 완성된 1-5 구조의 2파 진입존은 정의상 이미 지나간 자리이므로,
   // 그것을 현재 기회처럼 보여주면 사용자를 크게 오도한다.
-  const frame = developingFrame(developing);
+  const frame = developingFrame(developing, candles, opts);
 
   return {
     ...base,
@@ -958,7 +1019,7 @@ const IMPULSE_NEXT = {
  * anchorIndex(현재 구조의 시작 피벗이 놓인 캔들 인덱스)에서 끝나는 완성 구조를 찾는다.
  * 충격파(6피벗) → 조정파(4피벗) → 삼각형(6피벗) 순으로 시도해 가장 점수가 높은 것을 고른다.
  */
-export function detectPrevious(candles, pivots, anchorIndex, opts = {}) {
+export function detectPreviousAt(candles, pivots, anchorIndex, opts = {}) {
   if (!pivots || !pivots.length) return null;
   const k = pivots.findIndex(p => p.index === anchorIndex);
   if (k < 3) return null;
@@ -1028,6 +1089,97 @@ export function detectPrevious(candles, pivots, anchorIndex, opts = {}) {
   return best;
 }
 
+/**
+ * 직전 구조 탐색 — 현재 구조의 시작점에 정확히 맞붙는 완성 구조를 먼저 찾고,
+ * 없으면 그 앞쪽 피벗으로 앵커를 조금씩 물려 가며 다시 찾는다.
+ * 접점이 딱 맞아떨어지는 경우가 흔치 않아, 엄격히 보면 "직전 파동"이
+ * 아예 표시되지 않는 문제가 있었다. 맥락용 표시이므로 근처까지 허용한다.
+ */
+export function detectPrevious(candles, pivots, anchorIndex, opts = {}) {
+  const direct = detectPreviousAt(candles, pivots, anchorIndex, opts);
+  if (direct) return direct;
+  const k = pivots.findIndex(p => p.index === anchorIndex);
+  if (k < 4) return null;
+  for (let back = 1; back <= 3 && k - back >= 3; back++) {
+    const alt = detectPreviousAt(candles, pivots, pivots[k - back].index, opts);
+    if (alt) { alt.approxAnchor = true; return alt; }
+  }
+  return null;
+}
+
+/**
+ * 진행 중인 A-B-C 조정을 감지한다.
+ * detectDeveloping()은 충격파(1-5)만 보기 때문에, 지금 흐름이 조정이면
+ * "진행 중 구조가 없습니다"가 되어 현재가 근처가 비어 버린다. 그 공백을 메운다.
+ *
+ * 마지막 다리가 잠정 피벗인 경우만 다룬다.
+ *   4피벗(0-A-B-C) → C파 진행 중
+ *   3피벗(0-A-B)   → B파 진행 중
+ * A파 진행 중은 충격파 1파와 구분이 되지 않으므로 다루지 않는다.
+ */
+export function detectDevelopingCorrection(candles, pivots, opts = {}) {
+  if (!pivots || pivots.length < 3) return null;
+  const minLeg = opts.minLegBars ?? 2;
+  const last = pivots[pivots.length - 1];
+  if (!last.tentative) return null;
+
+  let best = null;
+  for (const dir of ['down', 'up']) {
+    const down = dir === 'down';
+    const startType = down ? 'H' : 'L';
+    const sign = down ? -1 : 1;
+
+    for (let m = 4; m >= 3; m--) {
+      if (pivots.length < m) continue;
+      const seg = pivots.slice(-m);
+      if (seg[0].type !== startType) continue;
+
+      let ok = true;
+      for (let k = 1; k < m; k++) {
+        if (seg[k].type === seg[k - 1].type) { ok = false; break; }
+        const forming = k === m - 1;
+        if (!forming && seg[k].index - seg[k - 1].index < minLeg) { ok = false; break; }
+      }
+      if (!ok) continue;
+
+      const P = seg.map(p => p.price);
+      const wA = (P[1] - P[0]) * sign;
+      if (wA <= 0) continue;
+      const wB = m >= 3 ? (P[1] - P[2]) * sign : 0;
+      if (m >= 3 && wB <= 0) continue;
+      const wC = m >= 4 ? (P[3] - P[2]) * sign : 0;
+      if (m >= 4 && wC <= 0) continue;
+
+      // B파가 시작점을 크게 넘어서면 조정으로 보기 어렵다(확장 플랫 허용선 1.4배)
+      if (wB / wA > 1.4) continue;
+
+      const leg = m === 4 ? 'C' : 'B';
+      const bRetr = wB / wA;
+      const cand = {
+        kind: 'correction', dir, pivots: seg, points: P,
+        waves: { wA, wB, wC },
+        ratios: { bRetr, cRatio: wA > 0 ? wC / wA : 0 },
+        currentLeg: leg,
+        completed: m - 2,
+        inProgress: true,
+        invalidation: P[0],
+        barsSince: 0,
+        // 얕은 되돌림이면 지그재그, 깊으면 플랫 계열로 잠정 분류
+        guess: bRetr < 0.9 ? '지그재그' : (bRetr > 1.0 ? '확장 플랫' : '플랫')
+      };
+      if (!best || cand.completed > best.completed) best = cand;
+    }
+  }
+  if (!best) return null;
+
+  const dw = best.dir === 'down' ? '하락' : '상승';
+  best.label = `${dw} 조정 ${best.currentLeg}파`;
+  best.note = best.currentLeg === 'C'
+    ? `${best.guess} 형태로 읽히며, 마지막 C파가 진행 중입니다. C파가 끝나면 조정이 마무리되고 직전 추세 방향으로 돌아설 가능성이 커집니다.`
+    : 'A파를 되돌리는 B파가 진행 중입니다. B파는 되돌림 폭에 따라 조정 유형이 갈리므로, 아직 형태를 단정하기 이릅니다.';
+  return best;
+}
+
 export function detectDeveloping(candles, pivots, opts = {}) {
   if (!pivots || pivots.length < 3) return null;
   const minLeg = opts.minLegBars ?? 2;
@@ -1046,7 +1198,9 @@ export function detectDeveloping(candles, pivots, opts = {}) {
         if (seg[k].type === seg[k - 1].type) { ok = false; break; }
         // 마지막 다리는 지금 형성 중이라 짧은 것이 정상이므로 길이 검사에서 제외한다
         const formingLeg = k === m - 1 && seg[k].tentative;
-        if (!formingLeg && seg[k].index - seg[k - 1].index < minLeg) { ok = false; break; }
+        // 돌파로 확인된 되돌림(2파·4파)은 1봉짜리여도 구조적으로 유효하다
+        const brokenOutLeg = k === m - 2 && seg[m - 1].tentative;
+        if (!formingLeg && !brokenOutLeg && seg[k].index - seg[k - 1].index < minLeg) { ok = false; break; }
       }
       if (!ok) continue;
 
@@ -1069,7 +1223,21 @@ export function detectDeveloping(candles, pivots, opts = {}) {
         dir, pivots: seg, points: P,
         waves: Object.fromEntries(w.map((v, i) => ['w' + (i + 1), v])),
         completed, currentWave, inProgress: tentative,
-        invalidation: P[0],
+        // 무효화선은 "지금 진행 중인 파동이 깨지는 선"이어야 실전에서 쓸 수 있다.
+        // 항상 0번 저점을 쓰면 4파·5파 구간에서 터무니없이 멀어진다.
+        //   2파 진행 → 0번 침범 시 폐기
+        //   3파 진행 → 2파 저점 침범 시 폐기
+        //   4파 진행 → 1파 고점 침범 시 폐기 (비중첩 규칙)
+        //   5파 진행 → 4파 저점 침범 시 폐기
+        invalidation: (currentWave === 4 && m >= 5) ? P[1]
+                    : (currentWave === 5 && m >= 6) ? P[4]
+                    : (currentWave === 3 && m >= 4) ? P[2]
+                    : P[0],
+        invalidationBase: P[0],
+        invalidationBasis: (currentWave === 4 && m >= 5) ? '1파 고점(비중첩 규칙)'
+                         : (currentWave === 5 && m >= 6) ? '4파 저점'
+                         : (currentWave === 3 && m >= 4) ? '2파 저점'
+                         : '구조 시작점',
         // 잠정 피벗은 현재 극점이므로 그 자체가 최신이다.
         // 확정 피벗으로 끝나는 구조만 경과 봉 수를 따진다.
         barsSince: tentative ? 0 : candles.length - 1 - seg[m - 1].index
@@ -1085,47 +1253,340 @@ export function detectDeveloping(candles, pivots, opts = {}) {
   return best;
 }
 
+/* ---------- 프랙탈 세부 파동 검증 ----------
+ * 엘리어트의 핵심 전제는 파동이 자기 닮음이라는 것이다.
+ * 추진 파동(1·3·5)은 한 급 아래에서 같은 방향의 5파로 나뉘고,
+ * 조정 파동(2·4)은 반대 방향의 3파(A-B-C)로 나뉜다.
+ *
+ * 시간봉 방향이 같다는 사실만으로는 이 관계를 확인할 수 없다.
+ * 상위 파동이 진행된 구간만 잘라 하위 시간봉을 다시 세어,
+ * 그 안에서 기대하는 세부 구조가 나오는지 직접 확인한다.
+ */
+const OPP = { up: 'down', down: 'up' };
+
+export function subdivisionExpectation(parentDir, wave) {
+  if (!parentDir || !Number.isFinite(wave)) return null;
+  const motive = wave === 1 || wave === 3 || wave === 5;
+  if (!motive && wave !== 2 && wave !== 4) return null;   // 6(완성) 등은 대상 아님
+  return motive
+    ? { kind: 'impulse', dir: parentDir, legs: 5,
+        text: `${wave}파는 한 급 아래에서 같은 방향 5파로 나뉘어야 합니다` }
+    : { kind: 'correction', dir: OPP[parentDir], legs: 3,
+        text: `${wave}파는 한 급 아래에서 반대 방향 3파(A-B-C)로 나뉘어야 합니다` };
+}
+
+export function verifySubdivision(parent, childCandles, opts = {}) {
+  const minBars = opts.minSubBars ?? 12;
+  if (!parent || !parent.ok) return { status: 'no_parent', ok: null };
+  const exp = subdivisionExpectation(parent.dir, parent.wave);
+  if (!exp) return { status: 'unsupported', ok: null, detail: '세부 구조를 규정할 수 없는 구간입니다' };
+  if (!childCandles || !childCandles.length) return { status: 'no_data', ok: null, detail: '하위 시간봉 자료 없음' };
+  if (parent.waveStartTime == null) return { status: 'no_data', ok: null, detail: '상위 파동 시작 시각 불명' };
+
+  /* 하위 시간봉 자료가 상위 파동 시작 시점까지 닿지 않으면
+     "구조가 없다"가 아니라 "볼 수 없다"이다. 둘을 구분해야 한다. */
+  if (childCandles[0].t > parent.waveStartTime) {
+    return {
+      status: 'out_of_range', ok: null, expected: exp,
+      detail: '하위 시간봉 자료가 상위 파동 시작 시점까지 닿지 않아 세부 구조를 확인할 수 없습니다'
+    };
+  }
+  const slice = childCandles.filter(c => c.t >= parent.waveStartTime);
+  if (slice.length < minBars) {
+    return {
+      status: 'insufficient', ok: null, bars: slice.length, expected: exp,
+      detail: `상위 파동 구간에 하위 봉이 ${slice.length}개뿐입니다. 세부 파동을 나누기에 부족합니다`
+    };
+  }
+
+  /* 메인 파이프라인과 같은 감도 사다리로 세부 구조를 찾는다 */
+  let sub = null;
+  for (const m of [opts.mult ?? 2.2, 1.6, 1.2, 0.9]) {
+    const p = detectPivots(slice, m, opts.atrPeriod ?? 14);
+    const d = detectDeveloping(slice, p, opts);
+    if (d) { sub = d; sub.mult = m; break; }
+  }
+  if (!sub) {
+    return {
+      status: 'no_structure', ok: null, bars: slice.length, expected: exp,
+      detail: '상위 파동 구간 안에서 하위 파동 구조가 잡히지 않습니다. 확인도 반증도 되지 않은 상태입니다'
+    };
+  }
+
+  const subKind = sub.kind === 'correction' ? 'correction' : 'impulse';
+  const dirOk = sub.dir === exp.dir;
+  const kindOk = subKind === exp.kind;
+  const observedLegs = subKind === 'correction' ? sub.completed : sub.completed;
+  const label = sub.label || (subKind === 'correction'
+    ? `${sub.dir === 'up' ? '상승' : '하락'} 조정 ${sub.currentLeg}파`
+    : `${sub.dir === 'up' ? '상승' : '하락'} ${sub.currentWave}파`);
+
+  if (!dirOk) {
+    return {
+      status: 'conflict', ok: false, bars: slice.length, expected: exp, sub, label,
+      detail: `기대는 ${exp.dir === 'up' ? '상승' : '하락'} 세부 구조인데 실제로는 ${label}입니다. 상위 카운트를 다시 봐야 합니다`
+    };
+  }
+  if (!kindOk) {
+    /* 진행 중 3파와 A-B-C 조정은 네 번째 파동이 나오기 전까지 형태가 같다.
+       이 단계에서 상충으로 단정하면 정상적인 구간마다 경고가 뜬다.
+       추진 5파가 실제로 전개됐을 때에만 조정이 아니라고 판정한다. */
+    const resolved = exp.kind === 'correction'
+      ? (subKind === 'impulse' && sub.currentWave >= 4)
+      : (subKind === 'correction' && sub.completed >= 3);
+    if (!resolved) {
+      return {
+        status: 'ambiguous', ok: null, bars: slice.length, expected: exp, sub, label,
+        detail: exp.kind === 'correction'
+          ? `${label} — 진행 중 3파와 A-B-C 조정은 아직 형태가 같아 구분되지 않습니다. 네 번째 파동이 나오면 판별됩니다`
+          : `${label} — 세부 구조가 아직 초기라 추진과 조정을 구분할 수 없습니다`
+      };
+    }
+    return {
+      status: 'conflict', ok: false, bars: slice.length, expected: exp, sub, label,
+      detail: exp.kind === 'correction'
+        ? `${label} — 조정이라면 세 파동에서 끝나야 하는데 다섯 파동으로 전개되고 있습니다. 상위 카운트를 다시 봐야 합니다`
+        : `방향은 맞지만 추진 5파가 아니라 ${label} 형태로 마무리됐습니다`
+    };
+  }
+
+  /* 방향과 형태가 맞아도 세부 파동이 아직 다 나오지 않았을 수 있다.
+     그 상태를 "확인"으로 부르면 진행 중인 것을 완료로 오인하게 된다. */
+  const enough = exp.kind === 'impulse' ? sub.currentWave >= 3 : sub.completed >= 1;
+  return {
+    status: enough ? 'match' : 'partial',
+    ok: enough, bars: slice.length, expected: exp, sub, label, observedLegs,
+    detail: enough
+      ? `상위 파동 구간 ${slice.length}봉 안에서 ${label}가 확인됩니다. 기대하는 세부 구조와 일치합니다`
+      : `${label} — 방향과 형태는 맞지만 세부 파동이 아직 초기입니다`
+  };
+}
+
+/* ---------- 진행 중 구조의 거래량 검증 ----------
+ * volumeProfile()은 피벗 6개(완성 충격파)를 요구하므로 진행 중 구조에는 쓸 수 없다.
+ * 그래서 지금까지는 3파를 가격 모양만으로 판정해 왔고, 거래량이 줄어드는데도
+ * "3파 전개 중"이라고 단정하는 문제가 있었다. 엘리어트에서 3파는 거래량이
+ * 가장 큰 구간이므로, 이 검증을 통과하지 못하면 조정일 가능성을 함께 알려야 한다.
+ */
+export function developingVolume(candles, dev, opts = {}) {
+  if (!candles || !dev || !dev.pivots || dev.pivots.length < 4) return null;
+  const p = dev.pivots;
+  const need = opts.volRatio ?? 1.1;          // 3파 거래량이 1파보다 10% 이상 많아야 정합
+  const lastIdx = candles.length - 1;
+
+  const v1 = avgVolume(candles, p[0].index, p[1].index);
+  // 3파는 진행 중이므로 2파 저점부터 현재까지를 3파 구간으로 본다
+  const endIdx = dev.currentWave === 3 ? lastIdx : p[3].index;
+  const v3 = avgVolume(candles, p[2].index, endIdx);
+  if (!(v1 > 0)) return null;
+
+  const ratio = v3 / v1;
+  return {
+    v1, v3,
+    ratio: +ratio.toFixed(2),
+    need,
+    ok: ratio >= need,
+    text: ratio >= need
+      ? `3파 거래량이 1파의 ${ratio.toFixed(2)}배 — 추진 파동에 정합`
+      : `3파 거래량이 1파의 ${ratio.toFixed(2)}배에 그침 — 추진 파동으로 보기 어려움`
+  };
+}
+
+/* ---------- 진행 중 구조의 합류 평가 ----------
+ * 완성 카운트용 confluence()와 산출 근거가 달라, 둘을 한 화면에 섞으면
+ * "합류 지수 65"와 "합류 적중 0/3"처럼 모순된 숫자가 동시에 뜬다.
+ * 진행 중 구조에는 이 함수의 결과만 쓴다. 항목별 배점을 그대로 노출해
+ * 왜 그 점수인지 사용자가 직접 확인할 수 있게 한다.
+ */
+export function developingConfluence(candles, dev, opts = {}) {
+  if (!dev || !dev.points || dev.points.length < 3) return null;
+  const P = dev.points;
+  const up = dev.dir === 'up';
+  const tol = opts.fibTolerance ?? 0.015;
+  const items = [];
+
+  /* 1) 2파가 전형적 피보 되돌림 구간(38.2~78.6%)에 안착했는가 — 40점 */
+  const levels = fibRetracements(P[0], P[1]);
+  const n = nearestFib(P[2], levels, tol);
+  const span = Math.abs(P[1] - P[0]);
+  const actual = span > 0 ? Math.abs(P[1] - P[2]) / span : 0;
+  const fibOk = n.hit && n.ratio >= 0.382 && n.ratio <= 0.786;
+  items.push({
+    key: 'fib', label: '2파 피보 되돌림', weight: 40, ok: fibOk,
+    detail: fibOk
+      ? `${(n.ratio * 100).toFixed(1)}% 구간에 안착`
+      : `실측 ${(actual * 100).toFixed(1)}% — 전형 구간(38.2~78.6%) 밖`
+  });
+
+  /* 2) 3파 거래량 우위 — 40점. 이 앱에서 가장 오래 빠져 있던 검증이다 */
+  const vol = developingVolume(candles, dev, opts);
+  items.push({
+    key: 'volume', label: '3파 거래량 우위', weight: 40,
+    ok: !!(vol && vol.ok),
+    detail: vol ? vol.text : '거래량 자료 부족 — 검증 불가'
+  });
+
+  /* 3) 모멘텀이 파동 방향과 일치하는가 — 20점 */
+  const r = rsi(candles, opts.rsiPeriod ?? 14);
+  const cur = Array.isArray(r) ? r[r.length - 1] : r;
+  const momOk = Number.isFinite(cur) && (up ? cur >= 55 : cur <= 45);
+  items.push({
+    key: 'momentum', label: '모멘텀 방향 일치', weight: 20,
+    ok: momOk,
+    detail: Number.isFinite(cur)
+      ? `RSI ${cur.toFixed(1)} — ${up ? '상승 추진 기준 55 이상' : '하락 추진 기준 45 이하'}`
+      : 'RSI 산출 불가'
+  });
+
+  const score = items.reduce((s, i) => s + (i.ok ? i.weight : 0), 0);
+  const hits = items.filter(i => i.ok).length;
+  return {
+    items, hits, total: items.length, score,
+    verified: !!(vol && vol.ok),
+    notes: items.map(i => `${i.label} — ${i.detail}`)
+  };
+}
+
 /**
  * 진행 중 구조에서 트레이딩 프레임을 만든다.
  * 2파가 끝나고 3파가 전개되기 시작하는 자리 — 엘리어트에서 손익비가 가장 좋은 구간이다.
+ *
+ * candles를 넘기면 현재가 기준으로 손익비를 다시 계산하고 거래량 검증을 붙인다.
  */
-export function developingFrame(dev) {
+export function developingFrame(dev, candles = null, opts = {}) {
   if (!dev) return { available: false, reason: '진행 중 구조가 없습니다' };
   const up = dev.dir === 'up';
   const P = dev.points;
 
-  if (dev.currentWave !== 3) {
+  // 진행 중 조정에는 3파 진입 프레임이 없다. 무효화선만 제공한다.
+  if (dev.kind === 'correction') {
     return {
       available: false,
-      reason: dev.currentWave >= 4
-        ? `이미 ${dev.currentWave >= 6 ? '충격파가 끝난' : dev.currentWave + '파'} 구간입니다. 3파 진입 자리는 지났습니다`
-        : '아직 2파 되돌림이 끝나지 않아 진입 기준을 정할 수 없습니다'
+      invalidation: P[0],
+      invalidationNote: up
+        ? '종가가 이 선 위로 올라가면 이 조정 해석은 폐기'
+        : '종가가 이 선 아래로 내려가면 이 조정 해석은 폐기',
+      reason: `조정 ${dev.currentLeg}파 진행 중입니다. 조정이 끝나야 진입 기준을 잡을 수 있습니다 (무효화선만 표시)`
     };
   }
-  const entry = P[2];
+
+  if (dev.currentWave !== 3) {
+    // 진입 기준(진입존·목표)은 3파 자리에서만 의미가 있지만,
+    // 무효화선은 카운트가 살아 있는 한 어느 파동 구간에서도 유효하다.
+    // 이것까지 감추면 "지금 이 해석이 언제 깨지는가"를 볼 수 없게 된다.
+    return {
+      available: false,
+      invalidation: dev.invalidation,
+      invalidationNote: (up
+        ? '종가가 이 선 아래로 내려가면 이 상승 카운트는 폐기'
+        : '종가가 이 선 위로 올라가면 이 하락 카운트는 폐기')
+        + (dev.invalidationBasis ? ` · 기준: ${dev.invalidationBasis}` : ''),
+      reason: dev.currentWave >= 4
+        ? `이미 ${dev.currentWave >= 6 ? '충격파가 끝난' : dev.currentWave + '파'} 구간입니다. 3파 진입 자리는 지났습니다 (무효화선만 표시)`
+        : '아직 2파 되돌림이 끝나지 않아 진입 기준을 정할 수 없습니다 (무효화선만 표시)'
+    };
+  }
   const zone = fibRetracements(P[0], P[1], [0.5, 0.618]);
   const ext = fibExtensions(P[0], P[1], P[2], [1.618, 2.618]);
-  const stop = P[0];
+  const target1 = ext[0].price, target2 = ext[1].price;
+
+  let zLo = Math.min(zone[0].price, zone[1].price);
+  let zHi = Math.max(zone[0].price, zone[1].price);
+
+  /* 손절선은 detectDeveloping이 정한 값을 그대로 쓴다.
+     예전에는 여기서 P[0](구조 시작점)을 따로 계산해, 같은 화면에 무효화선이
+     두 개(2파 저점 / 구조 시작점) 뜨고 손익비도 실제보다 넓게 나왔다.
+     카운트 무효화선은 한 곳에서만 만든다. */
+  const stop = dev.invalidation;
+  const hardStop = dev.invalidationBase ?? P[0];
+
+  /* 이론 진입존(1파의 0.5~0.618 되돌림)과 실제 2파 저점이 어긋나는 경우가 있다.
+     2파가 얕게 끝나면 이론 진입존이 무효화선 반대편에 놓여, 손절선 너머에서
+     진입하는 계산이 되고 손익비가 20:1 같은 허수로 부풀려진다.
+     진입존을 무효화선 쪽으로 잘라내고, 남는 폭이 없으면 성립하지 않는다고 밝힌다. */
+  let zoneValid = up ? (zHi > stop) : (zLo < stop);
+  if (zoneValid) {
+    if (up) zLo = Math.max(zLo, stop);
+    else zHi = Math.min(zHi, stop);
+  }
+  const zoneNote = zoneValid ? null
+    : '실제 2파 되돌림이 얕아 이론 진입존이 무효화선 너머에 놓입니다. 되돌림을 기다리는 진입 자리는 성립하지 않습니다';
+
+  /* 진입가는 실제로 체결될 값으로 잡아야 손익비가 의미를 갖는다.
+     현재가를 알면 현재가를, 모르면 진입존 중앙을 쓴다.
+     예전에는 2파 저점(P[2])으로 계산하면서 화면에는 그보다 높은 진입존을
+     안내해, 표시된 손익비가 실제보다 부풀려졌다. */
+  const price = (candles && candles.length) ? candles[candles.length - 1].c : null;
+  const zoneMid = (zLo + zHi) / 2;
+  const entry = price ?? zoneMid;
+  const entryBasis = price ? '현재가' : '진입존 중앙';
+
+  /* 진입존을 이미 지났는가 — 지났다면 표시된 손익비는 참고용이 아니라 경고 대상이다 */
+  const entryStale = price != null && (up ? price > zHi : price < zLo);
+  const entryPending = price != null && (up ? price < zLo : price > zHi);
+
   const risk = Math.abs(entry - stop);
-  const rr = risk > 0 ? Math.abs(ext[0].price - entry) / risk : 0;
+  const reward = Math.abs(target1 - entry);
+  const rr = risk > 0 ? reward / risk : 0;
+  const stopDistPct = entry > 0 ? (risk / entry) * 100 : 0;
+  const tightStop = stopDistPct < 0.5;   // 손절폭이 좁으면 노이즈에 먼저 걸린다
+
+  /* 같은 조건에서 진입존 중앙에 들어갔을 때의 값 — 비교용.
+     존이 성립하지 않거나 손절폭이 0.3% 미만이면 숫자를 내지 않는다.
+     계산은 되지만 현실에서 성립하지 않는 값을 크게 띄우는 것이 가장 위험하다. */
+  const zoneRisk = Math.abs(zoneMid - stop);
+  const zoneRiskPct = zoneMid > 0 ? (zoneRisk / zoneMid) * 100 : 0;
+  const rrZone = (zoneValid && zoneRiskPct >= 0.3)
+    ? +(Math.abs(target1 - zoneMid) / zoneRisk).toFixed(2)
+    : null;
+
+  const conf = developingConfluence(candles, dev, opts);
+  const hits = conf ? conf.hits : 0;
+  const volVerified = !!(conf && conf.verified);
+
+  const viable = rr >= 1.5 && !tightStop;
+  let verdict;
+  if (!viable) {
+    verdict = tightStop
+      ? `손절폭이 ${stopDistPct.toFixed(2)}%로 지나치게 좁음 — 노이즈에 먼저 걸릴 자리`
+      : '손익비 1.5 미만 — 자리 아님';
+  } else if (!volVerified) {
+    verdict = '3파 후보이나 거래량 미검증 — 조정일 가능성을 함께 봐야 하는 자리';
+  } else if (entryStale) {
+    verdict = '3파 전개 확인 — 다만 진입존은 이미 지났음';
+  } else {
+    verdict = '3파 전개 초입 — 무효화선 준수를 전제로 한 관찰 구간';
+  }
 
   return {
     available: true,
     direction: up ? 'long_candidate' : 'short_candidate',
-    entryZone: { from: zone[0].price, to: zone[1].price },
-    entry,
-    target1: ext[0].price, target2: ext[1].price,
+    entryZone: { from: zLo, to: zHi },
+    zoneValid, zoneNote,
+    entry, entryBasis, entryStale, entryPending,
+    price,
+    target1, target2,
     invalidation: stop,
-    invalidationNote: up
+    invalidationBasis: dev.invalidationBasis ?? '구조 시작점',
+    invalidationHard: hardStop,
+    invalidationNote: (up
       ? '종가가 이 선 아래로 내려가면 이 상승 카운트는 폐기'
-      : '종가가 이 선 위로 올라가면 이 하락 카운트는 폐기',
+      : '종가가 이 선 위로 올라가면 이 하락 카운트는 폐기')
+      + (dev.invalidationBasis ? ` · 기준: ${dev.invalidationBasis}` : ''),
     riskReward: +rr.toFixed(2),
-    viable: rr >= 1.5,
+    riskRewardAtZone: rrZone,
+    /* 손익비를 어떤 세 값으로 계산했는지 그대로 공개한다.
+       근거 없는 숫자 하나만 띄우면 검증할 수가 없다. */
+    rrBasis: { entry, stop, target: target1, risk, reward, entryBasis },
+    stopDistPct: +stopDistPct.toFixed(2),
+    tightStop,
+    viable,
     fromDeveloping: true,
-    confluenceHits: 0,
-    verdict: rr >= 1.5
-      ? '3파 전개 초입 — 무효화선 준수를 전제로 한 관찰 구간'
-      : '손익비 1.5 미만 — 자리 아님',
+    confluence: conf,
+    confluenceHits: hits,
+    confluenceScore: conf ? conf.score : 0,
+    volumeVerified: volVerified,
+    verdict,
     disclaimer: '이 산출값은 분석 결과이며 매매 지시가 아닙니다. 최종 판단과 책임은 사용자에게 있습니다.'
   };
 }
@@ -1141,9 +1602,25 @@ export function developingFrame(dev) {
 /** 시간봉 하나를 요약한다. 진행 중 구조를 우선 본다. */
 export function timeframeSummary(candles, opts = {}) {
   if (!candles || candles.length < 60) return { ok: false, reason: '데이터 부족' };
-  const pivots = detectPivots(candles, opts.mult ?? 2.2, opts.atrPeriod ?? 14);
-  const dev = detectDeveloping(candles, pivots, opts);
+  let pivots = detectPivots(candles, opts.mult ?? 2.2, opts.atrPeriod ?? 14);
+  let dev = detectDeveloping(candles, pivots, opts);
+  // 메인 카운트와 같은 감도 사다리를 쓴다.
+  // 여기만 고정 감도를 쓰면 차트는 "5파 전개 중"인데 정렬은 "구조 미형성"이라고
+  // 말하는 모순이 생긴다.
+  if (!dev) {
+    for (const m of [1.6, 1.2]) {
+      const p2 = detectPivots(candles, m, opts.atrPeriod ?? 14);
+      const d2 = detectDeveloping(candles, p2, opts);
+      if (d2) { dev = d2; pivots = p2; dev.mult = m; break; }
+    }
+  }
   if (!dev) return { ok: false, reason: '구조 미형성' };
+  /* 프랙탈 포함 관계를 확인하려면 시각 정보가 필요하다.
+     구조가 언제 시작했는지 모르면, 하위 시간봉의 파동이 상위 파동의
+     내부 파동인지 아니면 무관한 별개 구조인지 판별할 수 없다. */
+  const seg = dev.pivots;
+  const waveStartPivot = dev.inProgress ? seg[seg.length - 2] : seg[seg.length - 1];
+  const tOf = (p) => (p && candles[p.index] ? candles[p.index].t : null);
   return {
     ok: true,
     dir: dev.dir,
@@ -1151,6 +1628,10 @@ export function timeframeSummary(candles, opts = {}) {
     completed: dev.completed,
     inProgress: dev.inProgress,
     invalidation: dev.invalidation,
+    invalidationBasis: dev.invalidationBasis,
+    startTime: tOf(seg[0]),
+    waveStartTime: tOf(waveStartPivot),
+    endTime: candles[candles.length - 1].t,
     label: dev.currentWave >= 6
       ? `${dev.dir === 'up' ? '상승' : '하락'} 충격파 완성`
       : `${dev.dir === 'up' ? '상승' : '하락'} ${dev.currentWave}파`
@@ -1158,20 +1639,23 @@ export function timeframeSummary(candles, opts = {}) {
 }
 
 /** 되돌림 성격의 파동인가 (2파·4파) */
-function isRetracementWave(w) { return w === 2 || w === 4; }
+export function isRetracementWave(w) { return w === 2 || w === 4; }
 
 /**
  * 여러 시간봉 요약을 받아 정렬 상태를 해석한다.
  * frames: [{ tf, order, summary }] — order가 클수록 상위 시간봉
  * 반환: { aligned, higher, lower[], headline, text, guidance[], watch[] }
  */
-export function alignmentReading(frames) {
+export function alignmentReading(frames, opts = {}) {
   const valid = frames.filter(f => f.summary?.ok).sort((a, b) => b.order - a.order);
   if (valid.length < 2) {
     return {
       aligned: null,
       headline: '시간봉 비교 불가',
       text: '구조가 잡힌 시간봉이 둘 이상이어야 정렬을 판단할 수 있습니다.',
+      // 화면 쪽에서 항상 같은 모양을 기대할 수 있도록 빈 값을 채워 둔다
+      nesting: [], nestedAll: false, nestingKnown: false,
+      expectation: null, anyConflict: false, verifiedAlignment: false,
       guidance: [], watch: [], frames: valid
     };
   }
@@ -1185,12 +1669,64 @@ export function alignmentReading(frames) {
   const diff = lower.filter(f => f.summary.dir !== hDir);
   const aligned = diff.length === 0;
 
+  /* 방향이 같다는 것과 정렬됐다는 것은 다르다.
+     각 시간봉은 같은 알고리즘을 독립적으로 돌린 결과일 뿐이므로,
+     상위 파동이 진행된 구간을 잘라 하위 시간봉을 다시 세어
+     기대하는 세부 구조(추진 5파 / 조정 3파)가 실제로 나오는지 확인한다.
+     이 검증 없이 방향 일치만으로 "정렬"이라고 부르면
+     사용자는 실제보다 훨씬 강한 근거로 받아들인다. */
+  const hStart = higher.summary.waveStartTime;
+  const expectation = subdivisionExpectation(hDir, higher.summary.wave);
+  const nesting = lower.map(f => {
+    const s = f.summary.startTime;
+    const timeKnown = hStart != null && s != null;
+    // 하위 캔들이 함께 넘어온 경우에만 세부 파동까지 검증한다
+    const v = f.candles
+      ? verifySubdivision(higher.summary, f.candles, opts)
+      : { status: 'no_data', ok: null, detail: '하위 시간봉 자료가 없어 세부 구조를 확인하지 못했습니다' };
+    return {
+      tf: f.tf,
+      known: timeKnown,
+      // 시각 비교 — 하위 구조가 상위 현재 파동이 시작된 뒤에 출발했는가
+      afterStart: timeKnown ? s >= hStart : null,
+      // 세부 파동 검증 — 상위 파동 안에서 기대 구조가 나오는가
+      status: v.status,
+      verified: v.ok === true,
+      // 상충은 반증된 경우만이다. 판단 보류(ambiguous·insufficient)와 구분한다
+      conflict: v.status === 'conflict',
+      pending: v.ok === null,
+      label: v.label || null,
+      bars: v.bars ?? null,
+      detail: v.detail
+    };
+  });
+  const verifiedAll = nesting.length > 0 && nesting.every(n => n.verified);
+  const anyConflict = nesting.some(n => n.conflict);
+  const nestedAll = verifiedAll;
+  const nestingKnown = nesting.every(n => n.status !== 'no_data');
+
   const guidance = [], watch = [];
   let headline, text;
 
   if (aligned) {
-    headline = `모든 시간봉이 ${hWord} 방향으로 정렬`;
-    text = `${higher.tf}을 포함해 확인된 시간봉이 모두 같은 방향을 가리킵니다. 추세가 한 방향으로 정리된 국면으로, 엘리어트에서 가장 판단이 명확한 구간입니다.`;
+    if (verifiedAll) {
+      headline = `모든 시간봉이 ${hWord} 방향으로 정렬`;
+      text = `${higher.tf} ${higher.summary.wave}파가 진행된 구간을 잘라 하위 시간봉을 다시 세어 보면, ${expectation ? expectation.text.replace(/합니다$/, '는데') : ''} 실제로 그 구조가 확인됩니다. 방향이 같을 뿐 아니라 하위 파동이 상위 파동의 내부 파동으로 읽히는, 엘리어트에서 가장 판단이 명확한 구간입니다.`;
+    } else if (anyConflict) {
+      headline = `${hWord} 방향은 같으나 세부 구조가 어긋남`;
+      text = `확인된 시간봉이 모두 ${hWord}을 가리키지만, ${higher.tf} ${higher.summary.wave}파 구간을 하위 시간봉에서 다시 세어 보면 기대하는 세부 구조가 나오지 않습니다. 방향 일치가 상위 카운트를 확증해 주지 않는 상태이므로, 근거를 약하게 잡아야 합니다.`;
+      guidance.push('세부 구조가 어긋나는 것은 상위 파동 번호가 틀렸을 수 있다는 신호입니다. 대안 시나리오를 함께 보세요.');
+    } else {
+      headline = `${hWord} 방향 일치 — 세부 구조 미확인`;
+      text = `확인된 시간봉이 모두 ${hWord}을 가리킵니다. 다만 ${higher.tf} ${higher.summary.wave}파 안에서 하위 세부 파동이 아직 충분히 전개되지 않아, 프랙탈 관계까지 확인되지는 않았습니다. 각 시간봉을 따로 센 결과가 같은 방향을 가리키는 단계로 보는 편이 안전합니다.`;
+      guidance.push('시간봉마다 파동을 따로 셉니다. 방향이 같다는 것만으로 서로를 확증해 주지는 않습니다.');
+    }
+    if (expectation) {
+      watch.push(`${higher.tf} ${higher.summary.wave}파라면 ${expectation.text}. 하위 시간봉에서 그 구조가 완성되는지 지켜보세요.`);
+    }
+    for (const n of nesting) {
+      if (n.conflict) watch.push(`${n.tf} — ${n.detail}`);
+    }
     guidance.push(`방향은 ${higher.tf}이 정합니다. 하위 시간봉은 진입 시점을 고르는 데만 쓰세요.`);
     if (higher.summary.wave >= 5) {
       guidance.push(`다만 ${higher.tf}이 이미 ${higher.summary.wave}파 구간입니다. 추세 후반부이므로 새로 따라붙기에는 불리한 자리입니다.`);
@@ -1208,12 +1744,18 @@ export function alignmentReading(frames) {
     guidance.push(`지금 하위 시간봉 ${dWord}을 근거로 들어가는 것은 상위 추세를 거스르는 선택입니다. 초보자가 가장 크게 물리는 자리입니다.`);
 
     watch.push(`하위 시간봉의 ${dWord}이 A-B-C 세 파동으로 끝나면 되돌림이 맞습니다. 다섯 파동으로 뚜렷하게 전개되면 상위 카운트를 다시 봐야 합니다.`);
+    for (const n of nesting) {
+      if (n.detail && (n.conflict || n.verified)) watch.push(`${n.tf} 세부 구조 — ${n.detail}`);
+    }
     watch.push(`되돌림이 ${higher.tf} 직전 파동의 61.8%를 크게 넘어서면 상위 해석을 의심하세요.`);
     watch.push(`${higher.tf} 무효화선 ${higher.summary.invalidation.toFixed(2)}이 종가로 깨지면 그때 방향을 다시 정합니다.`);
   }
 
   return {
     aligned, higher, lower, same, diff,
+    nesting, nestedAll, nestingKnown, expectation, anyConflict,
+    // 방향 일치와 세부 파동 검증이 모두 성립할 때만 진짜 정렬로 본다
+    verifiedAlignment: aligned && verifiedAll,
     headline, text, guidance, watch, frames: valid
   };
 }
@@ -1320,7 +1862,7 @@ export function interpret(candles, result, opts = {}) {
   facts.push({ k: '변동성(ATR)', v: ctx.volatilityPct, type: 'pct_abs' });
 
   /* ---- 파동이 말하는 위치 ---- */
-  let headline, stageLabel, stageText;
+  let headline, stageLabel, stageText, confNote = null;
   const P = result?.primary;
   const D = result?.developing;
   const PREV = result?.previous;
@@ -1332,7 +1874,27 @@ export function interpret(candles, result, opts = {}) {
     const dirWord = up ? '상승' : '하락';
     const n = D.currentWave;
 
-    if (n >= 6) {
+    if (D.kind === 'correction') {
+      const leg = D.currentLeg;
+      headline = `${dirWord} 조정의 ${leg}파가 진행 중으로 보입니다`;
+      stageLabel = `조정 ${leg}파 전개 중`;
+      stageText = `직전 추세를 되돌리는 A-B-C 조정 구간으로 읽히며, ${D.note}`;
+      if (D.mult) stageText += ` 이 구조는 민감도(ATR×${D.mult})를 올려 잡은 것이라 신뢰도는 낮게 보는 것이 안전합니다.`;
+
+      if (leg === 'C') {
+        watch.push('C파가 A파 종점을 넘어서는지 보세요. 넘어서면 지그재그, 못 넘고 멈추면 플랫 계열로 갈립니다.');
+        watch.push(`무효화선(${D.invalidation.toFixed(2)})을 종가로 넘으면 조정 해석은 폐기하고 다시 세는 것이 규칙입니다.`);
+        caution.push('C파는 조정의 마지막 구간이라 방향이 곧 바뀔 수 있습니다. 조정 방향을 추격하는 것이 가장 위험한 자리입니다.');
+      } else {
+        watch.push('B파 되돌림 폭이 A파의 90%를 넘는지 보세요. 넘으면 플랫, 못 넘으면 지그재그 쪽입니다.');
+        caution.push('B파는 추세 재개로 착각하기 쉬운 구간입니다. 아직 조정 안이라는 점을 잊지 마세요.');
+      }
+      if (D.reinterpreted) {
+        stageText += ` 모양만 보면 새 추세의 1-2-3으로도 읽히지만, 직전에 반대 방향 충격파가 완성되었기 때문에 조정으로 해석했습니다.`;
+        watch.push(`대안 해석: 조정이 아니라 새 추세의 ${D.altCount}파일 가능성도 있습니다. 무효화선이 지켜지는지로 갈립니다.`);
+      }
+      confNote = '조정은 형태가 다양하고 변형이 많아, 충격파보다 카운트 신뢰도가 낮습니다.';
+    } else if (n >= 6) {
       headline = `${dirWord} 1-5 파동이 마무리된 것으로 보입니다`;
       stageLabel = '충격파 완성';
       stageText = `${dirWord} 방향의 다섯 파동이 모두 나온 것으로 읽힙니다. 통상 이 다음에는 A-B-C 조정이 뒤따릅니다. 추세를 따라가기보다 조정 폭을 확인하며 기다리는 구간입니다.`;
@@ -1342,9 +1904,22 @@ export function interpret(candles, result, opts = {}) {
       headline = `${dirWord} ${n}파가 진행 중으로 보입니다`;
       stageLabel = `${n}파 전개 중`;
       stageText = `${D.completed}개 파동이 확인되었고, 지금은 ${n}파가 만들어지는 중입니다. ${D.note}`;
+      // 기본 임계로는 안 잡혀 민감도를 올려 찾은 구조라면 신뢰도를 낮게 안내한다
+      if (D.mult) stageText += ` 다만 이 구조는 작은 스윙까지 보는 민감도(ATR×${D.mult})에서 잡힌 것이라, 큰 흐름의 파동보다 신뢰도는 낮게 보는 것이 안전합니다.`;
 
       if (n === 3) {
-        watch.push('3파는 거래량이 가장 많아야 정상입니다. 거래량이 따라오지 않으면 카운트를 의심해야 합니다.');
+        /* 거래량을 실제로 재서 알려준다. 예전에는 "거래량이 많아야 정상"이라는
+           원칙만 적어두고 정작 검증은 하지 않아, 거래량이 줄어드는 국면에서도
+           3파로 단정하는 일이 생겼다. */
+        const dv = developingVolume(candles, D, opts);
+        if (dv && dv.ok) {
+          watch.push(`3파 거래량 검증 통과 — ${dv.text}. 카운트를 뒷받침하는 근거입니다.`);
+        } else if (dv) {
+          watch.push(`3파 거래량 검증 실패 — ${dv.text}. 3파는 거래량이 가장 많아야 정상이므로, 지금 흐름은 추진 파동이 아니라 조정일 가능성을 함께 봐야 합니다.`);
+          caution.push('가격 모양만 3파처럼 보이고 거래량이 따라오지 않는 구간은, 되돌림을 추세로 착각하기 가장 쉬운 자리입니다.');
+        } else {
+          watch.push('3파는 거래량이 가장 많아야 정상입니다. 거래량이 따라오지 않으면 카운트를 의심해야 합니다.');
+        }
       } else if (n === 2) {
         watch.push('2파가 1파의 50~61.8%를 되돌리는 자리에서 멈추는지 지켜보세요. 1파 시작점을 넘으면 이 해석은 폐기됩니다.');
       } else if (n === 5) {
@@ -1468,23 +2043,40 @@ export function interpret(candles, result, opts = {}) {
     facts.push({ k: '무효화선까지', v: toInv, type: 'pct_abs', note: '이만큼 움직이면 해석 폐기' });
     facts.push({ k: '목표1까지', v: toT1, type: 'pct_abs' });
 
+    const B = F.rrBasis;
     reading.push({
       title: `손익비 ${F.riskReward} : 1`,
-      text: F.riskReward >= 1.5
+      text: (F.riskReward >= 1.5
         ? `해석이 맞았을 때 얻는 폭이 틀렸을 때 잃는 폭보다 ${F.riskReward}배 큽니다. 이런 자리를 골라 반복하는 것이 수익의 원리입니다.`
-        : '얻을 수 있는 폭에 비해 감수해야 할 폭이 큽니다. 굳이 이 자리를 잡을 이유가 크지 않습니다.',
+        : '얻을 수 있는 폭에 비해 감수해야 할 폭이 큽니다. 굳이 이 자리를 잡을 이유가 크지 않습니다.')
+        + (B ? ` 계산 기준은 진입 ${B.entry.toFixed(2)}(${B.entryBasis}) · 손절 ${B.stop.toFixed(2)} · 목표 ${B.target.toFixed(2)}입니다.` : ''),
       tone: F.riskReward >= 1.5 ? 'good' : 'weak'
     });
-    watch.push(`무효화선 ${F.invalidation.toFixed(2)}이 종가로 깨지는지가 핵심입니다. 깨지면 이 해석은 폐기하는 것이 규칙입니다.`);
+    if (F.zoneNote) {
+      caution.push(F.zoneNote + '. 이럴 때는 되돌림을 기다리기보다 카운트가 계속 유효한지만 지켜보는 편이 낫습니다.');
+    } else if (F.entryStale) {
+      const zTxt = `${Math.min(F.entryZone.from, F.entryZone.to).toFixed(2)} ~ ${Math.max(F.entryZone.from, F.entryZone.to).toFixed(2)}`;
+      caution.push(F.riskRewardAtZone != null
+        ? `현재가가 진입존(${zTxt})을 이미 벗어났습니다. 진입존 중앙에서 잡았다면 손익비가 ${F.riskRewardAtZone} : 1이었을 자리이고, 지금 들어가면 ${F.riskReward} : 1입니다.`
+        : `현재가가 진입존(${zTxt})을 이미 벗어났습니다. 표시된 손익비는 지금 들어갈 때의 값입니다.`);
+    }
+    if (F.tightStop) {
+      caution.push(`손절폭이 현재가 대비 ${F.stopDistPct}%밖에 되지 않습니다. 숫자상 손익비는 커 보여도 평범한 변동에 먼저 걸려 나갈 폭입니다.`);
+    }
+    if (!F.volumeVerified) {
+      caution.push('거래량 검증을 통과하지 못한 카운트입니다. 진입 기준을 그대로 따르기보다 거래량이 붙는지 먼저 확인하는 편이 안전합니다.');
+    }
   }
 
   /* ---- 초보자 공통 주의 ---- */
   caution.push('엘리어트 파동은 같은 차트를 두고도 사람마다 다르게 셉니다. 이 앱의 카운트도 여러 해석 중 하나일 뿐입니다.');
   caution.push('먼저 정할 것은 진입 가격이 아니라, 틀렸을 때 물러날 가격과 잃어도 되는 금액입니다.');
 
-  const confidenceNote = P
-    ? `이 해석의 신뢰도는 ${P.finalScore}점(100점 만점)입니다. 점수가 높아도 예측이 맞는다는 뜻은 아니며, 규칙과 근거에 얼마나 잘 맞는 구조인지를 나타냅니다.`
-    : '';
+  const confidenceNote = confNote
+    ? confNote
+    : P
+      ? `이 해석의 신뢰도는 ${P.finalScore}점(100점 만점)입니다. 점수가 높아도 예측이 맞는다는 뜻은 아니며, 규칙과 근거에 얼마나 잘 맞는 구조인지를 나타냅니다.`
+      : '';
 
   return { headline, stageLabel, stageText, facts, reading, watch, caution, confidenceNote, ctx };
 }
