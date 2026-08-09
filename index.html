@@ -141,6 +141,31 @@ canvas{display:block;width:100%;touch-action:pan-y}
 .nest span.ok{color:var(--brass);border-color:rgba(198,155,76,.4)}
 .nest span.no{color:var(--warn);border-color:rgba(224,138,60,.4)}
 .nest-exp{margin:6px 12px 0;font-size:11px;line-height:1.55;color:var(--tide)}
+/* ---- 변경 배너 · 판정 복기 ---- */
+.banner{padding:11px 12px;border-radius:var(--r);display:flex;gap:9px;align-items:flex-start;
+  border:1px solid rgba(255,176,32,.3);background:rgba(255,176,32,.08)}
+.banner.high{border-color:rgba(224,138,60,.45);background:rgba(224,138,60,.11)}
+.banner.low{border-color:rgba(255,255,255,.12);background:rgba(255,255,255,.04)}
+.banner i{font-style:normal;font-family:var(--mono);font-size:11px;color:var(--warn);flex:none;
+  padding-top:1px}
+.banner .bt{font-size:12.5px;font-weight:600;color:var(--foam);line-height:1.5}
+.banner .bx{font-size:11.5px;line-height:1.6;color:var(--tide);margin-top:3px}
+.banner button{margin-left:auto;flex:none;background:none;border:0;color:var(--tide);
+  font-size:15px;line-height:1;cursor:pointer;padding:0 2px}
+.hist-lead{margin:0 12px 10px;font-size:11.5px;line-height:1.6;color:var(--tide)}
+.hist-toggle{display:block;width:calc(100% - 24px);margin:10px 12px 12px;padding:8px;
+  border-radius:var(--r);border:1px solid rgba(255,255,255,.12);background:rgba(255,255,255,.03);
+  color:var(--tide);font-size:11.5px;font-family:inherit;cursor:pointer}
+.hitem{margin:0 12px 8px;padding:9px 10px;border-radius:var(--r);
+  border:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.025)}
+.hitem .hh{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap;font-size:12px;color:var(--foam)}
+.hitem .hw{font-family:var(--mono);font-size:10.5px;color:var(--tide)}
+.hitem .hc{margin-top:5px;font-size:11.5px;line-height:1.6;color:var(--tide)}
+.hitem .hm{margin-top:5px;font-family:var(--mono);font-size:10.5px;color:var(--contour)}
+.hcode{font-family:var(--mono);font-size:10px;padding:1px 5px;border-radius:4px;
+  border:1px solid rgba(255,255,255,.14);color:var(--tide)}
+.hcode.t{color:var(--brass);border-color:rgba(198,155,76,.4)}
+.hcode.f{color:var(--warn);border-color:rgba(224,138,60,.4)}
 .fwarn{margin:8px 12px 0;padding:8px 9px;border-radius:var(--r);font-size:11.5px;
   line-height:1.55;color:var(--warn);background:rgba(255,176,32,.09);
   border:1px solid rgba(255,176,32,.28)}
@@ -363,6 +388,7 @@ button.ghost:hover{color:var(--foam);border-color:var(--brass-dim)}
   </section>
 
   <aside style="display:flex;flex-direction:column;gap:14px">
+    <div id="changeBanner"></div>
     <div class="card" id="readCard">
       <div class="card-h"><span class="card-t">지금 상황 읽기</span>
         <span class="card-n">초보자용</span></div>
@@ -430,6 +456,16 @@ button.ghost:hover{color:var(--foam);border-color:var(--brass-dim)}
       <dl class="rows" id="frame"></dl>
       <div id="verdict"></div>
       <p class="disc" id="disc"></p>
+    </div>
+
+    <div class="card" id="histCard">
+      <div class="card-h"><span class="card-t">판정 복기</span>
+        <span class="card-n" id="stabBadge">—</span></div>
+      <p class="hist-lead">카운트는 새 데이터가 들어오면 바뀝니다. 방법의 성질이지
+        오류가 아닙니다. 다만 왜 바뀌었는지는 밝힐 수 있어야 합니다.</p>
+      <div id="stabText"></div>
+      <button class="hist-toggle" id="histToggle" aria-expanded="false">기록 펼치기</button>
+      <div id="histList" hidden></div>
     </div>
   </aside>
 </main>
@@ -2571,7 +2607,7 @@ function interpret(candles, result, opts = {}) {
 const TFS = [['1h','1시간'],['4h','4시간'],['1d','일봉'],['1w','주봉']];
 
 const $ = id => document.getElementById(id);
-const state = { candles:[], result:null, interp:null, view:'primary',
+const state = { candles:[], result:null, interp:null, history:[], change:null, view:'primary',
   sym:'BTCUSDT', tf:'4h', vp:null, vz:1, showPrev:true, align:null };
 
 /* ---------- 뷰포트: 핀치 줌 / 팬 ----------
@@ -3731,8 +3767,103 @@ function analyze(){
     state.result=analyzeFull(state.candles,{mult:2.2});
     state.interp=interpret(state.candles,state.result);
   }
-  redraw(); renderPanels(); renderInterp(); zoomLabel();
+  recordSnapshot();
+  redraw(); renderPanels(); renderInterp(); renderHistory(); zoomLabel();
 }
+
+/* ---------- 판정 이력 ----------
+ * 판정이 달라졌을 때만 기록한다. 종목·시간봉마다 따로 관리하며 30건까지 남긴다.
+ * 과거 캔들을 지금 엔진으로 다시 돌리지 않는다. 현재 감도가 과거 판단에
+ * 소급 적용되면 "그때 앱이 이렇게 말했다"는 기록으로서의 가치가 사라진다.
+ */
+const HKEY=()=>`ewr.hist.${state.sym}.${state.tf}`;
+const SEEN=()=>`ewr.seen.${state.sym}.${state.tf}`;
+function loadHistory(){ const h=store.get(HKEY(),[]); return Array.isArray(h)?h:[]; }
+function saveHistory(h){ store.set(HKEY(),h.slice(-30)); }
+
+function recordSnapshot(){
+  state.history=loadHistory();
+  state.change=null;
+  if(!state.result) return;
+  const snap=snapshotState(state.result,state.candles,
+    {sym:state.sym,tf:state.tf,mult:2.2});
+  if(!snap) return;
+  const prev=state.history[state.history.length-1]||null;
+  if(!prev){ state.history=[snap]; saveHistory(state.history); return; }
+
+  const d=diffSnapshots(prev,snap);
+  if(d){
+    state.history=[...state.history,snap];
+    saveHistory(state.history);
+    state.change=d;
+  } else {
+    // 판정이 같으면 마지막 기록의 시각·가격만 갱신해 이력이 부풀지 않게 한다
+    state.history[state.history.length-1]={...prev,ts:snap.ts,price:snap.price,
+      lastBarT:snap.lastBarT};
+    saveHistory(state.history);
+  }
+}
+
+function renderHistory(){
+  const h=state.history||[];
+  const st=stabilityReading(h);
+  $('stabBadge').textContent=st.label;
+  $('stabBadge').style.color=st.level==='unstable'?'var(--warn)'
+    :st.level==='stable'?'var(--brass)':'';
+  $('stabText').innerHTML=`<p class="hist-lead" style="margin-bottom:0">${st.text}</p>`;
+
+  /* 이력 전체를 앞뒤로 비교해 변화 목록을 만든다 */
+  const items=[];
+  for(let i=h.length-1;i>0;i--){
+    const d=diffSnapshots(h[i-1],h[i]);
+    if(d) items.push(d);
+  }
+  $('histToggle').textContent=items.length
+    ? (($('histList').hidden?'기록 펼치기':'기록 접기')+` (${items.length}건)`)
+    : '기록 없음';
+  $('histToggle').disabled=!items.length;
+
+  $('histList').innerHTML=items.length?items.map(d=>{
+    const t=new Date(d.toAt);
+    const when=`${t.getMonth()+1}/${t.getDate()} ${String(t.getHours()).padStart(2,'0')}:${
+      String(t.getMinutes()).padStart(2,'0')}`;
+    const held=d.invalidationHeld===false?' · 무효화선 이탈'
+      :d.invalidationHeld===true?' · 무효화선 유지':'';
+    return `<div class="hitem">
+      <div class="hh"><span class="hw">${when}</span>
+        <span>${d.from} → <b>${d.to}</b></span>
+        <span class="hcode ${d.cause.trustworthy?'t':'f'}">${d.cause.code} ${d.cause.title}</span></div>
+      <div class="hc">${d.cause.text}</div>
+      <div class="hm">${fmt(d.fromPrice)} → ${fmt(d.toPrice)} (${
+        d.priceChangePct>0?'+':''}${d.priceChangePct}%)${held}</div>
+    </div>`;
+  }).join(''):'';
+
+  renderBanner();
+}
+
+function renderBanner(){
+  const d=state.change;
+  const el=$('changeBanner');
+  /* 방향·구조 유형·파동 번호가 바뀌었을 때만 알린다.
+     사소한 변화까지 띄우면 사용자가 배너 자체를 무시하게 된다. */
+  if(!d||!d.notable){ el.innerHTML=''; return; }
+  const key=`${d.toAt}|${d.to}`;
+  if(store.get(SEEN(),null)===key){ el.innerHTML=''; return; }
+  el.innerHTML=`<div class="banner ${d.cause.severity}">
+    <i>${d.cause.severity==='low'?'·':'!'}</i>
+    <div><div class="bt">${d.from} → ${d.to}</div>
+      <div class="bx"><b style="color:var(--foam)">${d.cause.title}</b> — ${d.cause.text}</div></div>
+    <button id="bnClose" aria-label="닫기">×</button></div>`;
+  $('bnClose').onclick=()=>{ store.set(SEEN(),key); el.innerHTML=''; };
+}
+
+$('histToggle').onclick=()=>{
+  const L=$('histList');
+  L.hidden=!L.hidden;
+  $('histToggle').setAttribute('aria-expanded',String(!L.hidden));
+  renderHistory();
+};
 function redraw(){ drawPrice(); drawVol(); drawRsi(); }
 
 async function refresh(resetView){
