@@ -42,7 +42,7 @@ writeFileSync(`${OUT}/manifest.json`, JSON.stringify({
 }, null, 2));
 
 /* 서비스워커 — 앱 셸만 캐시, 시세는 항상 네트워크 우선 */
-writeFileSync(`${OUT}/sw.js`, `const C='ewr-v7';
+writeFileSync(`${OUT}/sw.js`, `const C='ewr-v8';
 const SHELL=['./','./index.html','./manifest.json'];
 self.addEventListener('install',e=>{
   e.waitUntil(caches.open(C).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()));
@@ -63,5 +63,29 @@ self.addEventListener('fetch',e=>{
 });
 `);
 
+/* ---------- 빌드 무결성 검사 ----------
+ * 테스트는 engine.mjs를 직접 불러 검사하므로, 함수가 주입 구간 밖에 있어도
+ * 전부 통과한다. 실제로 그런 일이 있었다: 새로 추가한 함수들이
+ * ENGINE_END 뒤에 붙어 index.html에 들어가지 않았고, 테스트는 모두 녹색인데
+ * 앱은 화면 절반이 비어 있었다. 그래서 빌드 결과물을 직접 검사한다.
+ */
+const declared = [...engineSrc.matchAll(/^export\s+function\s+([A-Za-z0-9_$]+)/gm)]
+  .map(m => m[1]);
+const missing = declared.filter(n =>
+  !new RegExp(`function\\s+${n}\\s*\\(`).test(html));
+if (missing.length) {
+  console.error('빌드 실패 — 다음 함수가 index.html에 주입되지 않았습니다:');
+  console.error('  ' + missing.join(', '));
+  console.error('  ENGINE_START ~ ENGINE_END 구간 안에 있는지 확인하세요.');
+  process.exit(1);
+}
+
+// 주입 구간 밖에 코드가 남아 있으면 알린다
+const after = engineSrc.split('/*==ENGINE_END==*/')[1] || '';
+if (after.trim()) {
+  console.error('빌드 실패 — ENGINE_END 뒤에 코드가 남아 있습니다. 이 부분은 앱에 포함되지 않습니다.');
+  process.exit(1);
+}
+
 const bytes = Buffer.byteLength(html, 'utf8');
-console.log(`빌드 완료 → ${OUT}/index.html (${(bytes / 1024).toFixed(1)} KB)`);
+console.log(`빌드 완료 → ${OUT}/index.html (${(bytes / 1024).toFixed(1)} KB, 엔진 함수 ${declared.length}개 확인)`);

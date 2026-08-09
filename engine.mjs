@@ -2131,7 +2131,6 @@ export function interpret(candles, result, opts = {}) {
 
   return { headline, stageLabel, stageText, facts, reading, watch, caution, confidenceNote, ctx };
 }
-/*==ENGINE_END==*/
 
 /* ==========================================================================
  * 카운트 변화 이력
@@ -2348,3 +2347,5 @@ export function stabilityReading(history, window = 10) {
       : `최근 ${h.length}회 판정에서 방향이 ${flips}번이나 바뀌었습니다. 이 시간봉만으로 판단하기 어려운 구간이며, 상위 시간봉을 기준으로 삼는 편이 낫습니다.`;
   return { level, flips, samples: h.length, label, text };
 }
+
+/*==ENGINE_END==*/

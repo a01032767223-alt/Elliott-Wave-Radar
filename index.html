@@ -2599,6 +2599,223 @@ function interpret(candles, result, opts = {}) {
 
   return { headline, stageLabel, stageText, facts, reading, watch, caution, confidenceNote, ctx };
 }
+
+/* ==========================================================================
+ * 카운트 변화 이력
+ *
+ * 엘리어트는 새 데이터가 들어오면 카운트가 바뀌는 것이 정상이다.
+ * 문제는 바뀐 결과만 보여주고 이유를 대지 않는 것이다. 그러면 사용자는
+ * 방법의 성질인지 앱의 결함인지 구분할 수 없다.
+ *
+ * 여기서는 판정 결과를 스냅샷으로 남기고, 두 스냅샷을 비교해
+ * 무엇이 왜 바뀌었는지 분류한다. 원인을 모르면 모른다고 적는다.
+ * 그럴듯한 사후 설명을 붙이는 것이 신뢰를 가장 크게 무너뜨린다.
+ * ========================================================================== */
+
+/** 지금 판정을 나중에 비교할 수 있는 형태로 굳혀 둔다. */
+function snapshotState(result, candles, meta = {}) {
+  if (!result || !candles || !candles.length) return null;
+  const last = candles[candles.length - 1];
+  const D = result.developing;
+  const F = result.frame;
+  const P = result.primary;
+  const A = result.alternate;
+  const conf = F && F.confluence ? F.confluence : null;
+
+  return {
+    v: 1,
+    ts: meta.ts ?? Date.now(),
+    sym: meta.sym ?? null,
+    tf: meta.tf ?? null,
+    price: last.c,
+    lastBarT: last.t,
+    barCount: candles.length,
+    // 진행 중 구조 — 사용자가 화면에서 보는 판정의 본체
+    dir: D ? D.dir : null,
+    wave: D ? (D.currentWave ?? null) : null,
+    leg: D ? (D.currentLeg ?? null) : null,
+    kind: D ? (D.kind === 'correction' ? 'correction' : 'impulse') : null,
+    invalidation: D ? D.invalidation : null,
+    invalidationBase: D ? (D.invalidationBase ?? null) : null,
+    /* 어떤 피벗 감도로 셌는지 남긴다.
+       가격이 아니라 세는 방식이 바뀌어 카운트가 달라진 경우를
+       판별할 수 있는 유일한 단서다. */
+    mult: D ? (D.mult ?? meta.mult ?? 3) : null,
+    pivotCount: Array.isArray(result.pivots) ? result.pivots.length : null,
+    target1: F && F.available ? F.target1 : null,
+    entryFrom: F && F.available ? F.entryZone.from : null,
+    entryTo: F && F.available ? F.entryZone.to : null,
+    confScore: conf ? conf.score : null,
+    confHits: conf ? conf.hits : null,
+    volOk: F ? !!F.volumeVerified : null,
+    // 주·대안 점수차가 좁으면 순위가 쉽게 뒤집힌다
+    primaryScore: P ? P.finalScore : null,
+    alternateScore: A ? A.finalScore : null,
+    scoreGap: (P && A) ? (P.finalScore - A.finalScore) : null,
+    label: D ? (D.label ?? null) : null
+  };
+}
+
+const DIR_KO = { up: '상승', down: '하락' };
+const dirKo = (d) => DIR_KO[d] ?? '방향 미정';
+
+/** 스냅샷 하나를 사람이 읽는 한 줄로 만든다. */
+function describeSnapshot(s) {
+  if (!s) return '판정 없음';
+  if (!s.dir) return '구조 미형성';
+  const w = s.kind === 'correction'
+    ? `조정 ${s.leg ?? '?'}파`
+    : `${s.wave ?? '?'}파`;
+  return `${dirKo(s.dir)} ${w}`;
+}
+
+/**
+ * 두 스냅샷을 비교해 무엇이 어떻게 바뀌었는지 분류한다.
+ * 원인 코드는 A~F이며, 겹칠 수 있으므로 우선순위로 하나를 고른다.
+ */
+function classifyChange(prev, curr) {
+  if (!prev || !curr) return null;
+
+  const dirChanged = prev.dir !== curr.dir;
+  const waveChanged = prev.wave !== curr.wave || prev.leg !== curr.leg;
+  const kindChanged = prev.kind !== curr.kind;
+  const newBar = curr.lastBarT > prev.lastBarT;
+  const multChanged = prev.mult != null && curr.mult != null && prev.mult !== curr.mult;
+  const pivotSame = prev.pivotCount != null && prev.pivotCount === curr.pivotCount;
+
+  if (!dirChanged && !waveChanged && !kindChanged) return null;   // 볼 만한 변화 없음
+
+  /* G. 구조가 처음 잡혔거나 사라진 경우 — 이전 판정이 바뀐 것이 아니다.
+     이것을 "원인 미상"으로 묶으면, 정작 설명이 필요한 변화와 뒤섞여
+     원인 미상이라는 표시 자체가 의미를 잃는다. */
+  if (!prev.dir && curr.dir) {
+    return {
+      code: 'G', severity: 'low', title: '구조 형성',
+      text: '이전에는 파동으로 볼 만한 구조가 잡히지 않았습니다. 판정이 바뀐 것이 아니라 이제 처음 구조가 그려진 것입니다.',
+      trustworthy: true
+    };
+  }
+  if (prev.dir && !curr.dir) {
+    return {
+      code: 'G', severity: 'medium', title: '구조 소멸',
+      text: '파동으로 볼 만한 구조가 더 이상 잡히지 않습니다. 방향을 제시할 수 없는 구간이며, 억지로 세기보다 기다리는 편이 낫습니다.',
+      trustworthy: true
+    };
+  }
+
+  /* A. 무효화선 이탈 — 규칙대로 폐기된 경우. 앱이 미리 예고한 대로다. */
+  if (prev.invalidation != null && prev.dir) {
+    const broke = prev.dir === 'up'
+      ? curr.price < prev.invalidation
+      : curr.price > prev.invalidation;
+    if (broke) {
+      return {
+        code: 'A', severity: 'high', title: '무효화선 이탈',
+        text: `이전 해석의 무효화선 ${prev.invalidation.toFixed(2)}을 종가가 넘어섰습니다. 앱이 미리 폐기 조건으로 안내했던 자리이며, 규칙대로 카운트를 버린 것입니다.`,
+        trustworthy: true
+      };
+    }
+  }
+
+  /* B. 새 파동 확정 — 방향과 형태는 그대로이고 번호만 하나 진행했다. */
+  if (!dirChanged && !kindChanged && prev.wave != null && curr.wave === prev.wave + 1) {
+    return {
+      code: 'B', severity: 'medium', title: '새 파동 확정',
+      text: `${prev.wave}파가 끝나고 ${curr.wave}파로 넘어간 것으로 확정됐습니다. 방향은 그대로이며 정상적인 진행입니다.`,
+      trustworthy: true
+    };
+  }
+
+  /* D. 봉 마감 — 미완성 봉이 확정되면서 구조가 굳어진 경우. */
+  if (newBar && pivotSame && !dirChanged) {
+    return {
+      code: 'D', severity: 'low', title: '봉 마감으로 확정',
+      text: '새 봉이 마감되면서 직전까지 미완성이던 구간이 확정됐습니다. 시간이 지나면 자연히 생기는 변화입니다.',
+      trustworthy: true
+    };
+  }
+
+  /* E. 주·대안 역전 — 점수 차가 좁으면 순위가 쉽게 뒤집힌다. */
+  if (prev.scoreGap != null && prev.scoreGap < 15 && (dirChanged || kindChanged)) {
+    return {
+      code: 'E', severity: 'high', title: '주·대안 시나리오 역전',
+      text: `직전 판정에서 주 시나리오와 대안의 점수 차가 ${prev.scoreGap}점밖에 되지 않았습니다. 순위가 뒤집힌 것이며, 애초에 확신이 약한 국면이었다는 뜻입니다.`,
+      trustworthy: true
+    };
+  }
+
+  /* C. 피벗 감도 변화 — 가격이 아니라 세는 방식이 바뀐 경우.
+     사용자가 가장 당황하는 유형이므로 앱 쪽 사정임을 분명히 밝힌다. */
+  if (multChanged) {
+    return {
+      code: 'C', severity: 'high', title: '피벗 감도 변화',
+      text: `파동을 세는 임계값이 ${prev.mult}에서 ${curr.mult}로 바뀌면서 같은 가격 구간이 다르게 세어졌습니다. 시장이 변한 것이 아니라 앱이 구조를 잡는 방식이 달라진 것입니다. 이 경우 이전 판정이 틀렸다기보다, 두 해석이 함께 가능한 구간으로 보는 편이 맞습니다.`,
+      trustworthy: false
+    };
+  }
+
+  /* F. 원인 미상 — 억지로 설명을 붙이지 않는다. */
+  return {
+    code: 'F', severity: 'medium', title: '원인 미상',
+    text: '카운트가 바뀌었지만 무효화선 이탈·파동 확정·감도 변화 중 어디에도 해당하지 않습니다. 설명을 지어내기보다 그대로 알립니다. 대안 시나리오를 함께 확인해 보세요.',
+    trustworthy: false
+  };
+}
+
+/** 배너로 알릴 만한 변화인지 판정한다. 방향·파동 번호·구조 유형 변경이 대상이다. */
+function isNotableChange(prev, curr) {
+  if (!prev || !curr) return false;
+  if (prev.dir !== curr.dir) return true;
+  if (prev.kind !== curr.kind) return true;
+  if (prev.wave !== curr.wave) return true;
+  if (prev.leg !== curr.leg) return true;
+  return false;
+}
+
+/** 두 스냅샷 사이의 변화를 사람이 읽는 형태로 정리한다. */
+function diffSnapshots(prev, curr) {
+  if (!prev || !curr) return null;
+  const cause = classifyChange(prev, curr);
+  if (!cause) return null;
+  const held = prev.invalidation != null && prev.dir
+    ? (prev.dir === 'up' ? curr.price >= prev.invalidation : curr.price <= prev.invalidation)
+    : null;
+  return {
+    from: describeSnapshot(prev),
+    to: describeSnapshot(curr),
+    fromAt: prev.ts, toAt: curr.ts,
+    fromPrice: prev.price, toPrice: curr.price,
+    priceChangePct: prev.price > 0
+      ? +(((curr.price - prev.price) / prev.price) * 100).toFixed(2) : null,
+    prevInvalidation: prev.invalidation,
+    invalidationHeld: held,
+    notable: isNotableChange(prev, curr),
+    cause
+  };
+}
+
+/**
+ * 최근 이력에서 방향이 몇 번 뒤집혔는지 센다.
+ * 자주 바뀌는 시간봉은 그 자체가 "지금은 판단이 어렵다"는 정보다.
+ */
+function stabilityReading(history, window = 10) {
+  const h = (history || []).filter(s => s && s.dir).slice(-window);
+  if (h.length < 2) {
+    return { level: 'unknown', flips: 0, samples: h.length, label: '이력 부족',
+      text: '변화를 판단할 만큼 기록이 쌓이지 않았습니다.' };
+  }
+  let flips = 0;
+  for (let i = 1; i < h.length; i++) if (h[i].dir !== h[i - 1].dir) flips++;
+  const level = flips <= 1 ? 'stable' : flips <= 3 ? 'shifting' : 'unstable';
+  const label = level === 'stable' ? '안정' : level === 'shifting' ? '유동적' : '불안정';
+  const text = level === 'stable'
+    ? `최근 ${h.length}회 판정에서 방향이 ${flips}번 바뀌었습니다. 이 시간봉의 해석은 비교적 일관됩니다.`
+    : level === 'shifting'
+      ? `최근 ${h.length}회 판정에서 방향이 ${flips}번 바뀌었습니다. 아직 한쪽으로 정리되지 않은 국면입니다.`
+      : `최근 ${h.length}회 판정에서 방향이 ${flips}번이나 바뀌었습니다. 이 시간봉만으로 판단하기 어려운 구간이며, 상위 시간봉을 기준으로 삼는 편이 낫습니다.`;
+  return { level, flips, samples: h.length, label, text };
+}
+
 /*==ENGINE_END==*/
 
 /* ============================================================

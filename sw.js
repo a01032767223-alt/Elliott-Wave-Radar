@@ -1,4 +1,4 @@
-const C='ewr-v7';
+const C='ewr-v8';
 const SHELL=['./','./index.html','./manifest.json'];
 self.addEventListener('install',e=>{
   e.waitUntil(caches.open(C).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()));

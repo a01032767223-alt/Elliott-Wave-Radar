@@ -1,6 +1,6 @@
 {
   "name": "elliott-wave-radar",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "엘리어트 파동 자동 카운팅과 피보나치·거래량·RSI 합류 분석 PWA",
   "private": true,
   "type": "module",
@@ -9,6 +9,11 @@
     "test": "node --test tests/*.mjs",
     "verify": "npm run build && npm test"
   },
-  "engines": { "node": ">=18" },
-  "license": "MIT"
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "jsdom": "^24.0.0"
+  }
 }
